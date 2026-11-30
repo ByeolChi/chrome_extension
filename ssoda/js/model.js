@@ -121,10 +121,12 @@ export function newEnvironment(name = '새 환경') {
 }
 
 // 환경별 SSH 터널 설정. enabled 이면 이 환경에서 보내는 요청은 SSH 서버를 거쳐 curl 로 실행된다.
-// 비밀번호는 저장하지 않는다 (app.sshSecrets 에 메모리로만 잠시 보관).
+// 비밀번호·키 암호는 저장하지 않는다 (app.sshSecrets 에 메모리로만 잠시 보관). 키 파일은 경로만 둔다.
 export function newSsh() {
-  return { enabled: false, host: '', port: 22, user: '', legacy: false };
+  return { enabled: false, host: '', port: 22, user: '', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true };
 }
+
+export const SSH_KEY_PATH_MAX = 1024;
 
 export function normalizeSsh(ssh) {
   const src = ssh && typeof ssh === 'object' ? ssh : {};
@@ -135,7 +137,27 @@ export function normalizeSsh(ssh) {
     user: String(src.user || '').trim(),
     // 구형 서버 호환: SHA-1 기반 ssh-rsa 호스트 키 허용 (사용자가 켠 환경에서만)
     legacy: !!src.legacy,
+    // 로그인 방식: 'password' | 'key' (키 파일)
+    auth: src.auth === 'key' ? 'key' : 'password',
+    keyPath: String(src.keyPath || '').trim().slice(0, SSH_KEY_PATH_MAX),
+    // 서버 질문(키보드 인증·OTP) 받기. 서버가 보낸 글이 Windows 에서는 cmd.exe 를 지나가므로 켠 환경에서만 쓴다 (예전 환경도 꺼짐으로 시작)
+    kbdInteractive: !!src.kbdInteractive,
+    // 끄면 비밀번호를 기억하지 않고 요청마다 새로 접속해 묻는다 (비밀번호 뒤에 OTP 를 붙여 넣는 서버)
+    rememberPassword: src.rememberPassword !== false,
   };
+}
+
+/**
+ * 키 파일 경로 검사 (도우미도 한 번 더 검사한다). '' 이면 통과.
+ * 네트워크 경로(\\서버\…)를 열면 Windows 가 그 서버로 로그인 정보(NTLM)를 보낼 수 있어 막는다.
+ */
+export function sshKeyPathProblem(path) {
+  const p = String(path || '').trim();
+  if (!p) return '키 파일 경로를 입력하세요.';
+  if (/^[\\/]{2}/.test(p)) return '네트워크 경로(\\\\서버\\…)는 쓸 수 없습니다. 이 PC 의 파일 경로를 입력하세요.';
+  if (/["%\r\n]/.test(p)) return '경로에 쓸 수 없는 글자(" % 줄바꿈)가 있습니다.';
+  if (!/^(?:[A-Za-z]:[\\/]|\/|~[\\/])/.test(p)) return '전체 경로를 입력하세요. 예) C:\\Users\\hong\\.ssh\\id_ed25519';
+  return '';
 }
 
 /* ---------------- 트리 헬퍼 ---------------- */

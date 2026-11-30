@@ -29,7 +29,7 @@ async function confirmRestore(raw) {
     ssh.length
       ? h('div.restore-warn',
           h('p', h('b', `SSH 터널을 쓰는 환경 ${ssh.length}개`)),
-          h('ul', ssh.slice(0, MAX).map((s) => h('li', h('span', s.name), h('code', s.server)))))
+          h('ul', ssh.slice(0, MAX).map((s) => h('li', h('span', s.name), h('code', [s.server, ...(s.notes || [])].join(' · '))))))
       : null,
     secretRowsIn(data)
       ? h('p.muted', `비밀 변수 ${secretRowsIn(data)}개는 이름만 들어 있습니다. 이 브라우저의 보관함에 같은 변수의 값이 없으면 복원한 뒤 다시 넣어야 합니다.`)

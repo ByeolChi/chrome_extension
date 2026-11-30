@@ -252,7 +252,7 @@ test('백업 검사: 깨진 항목 정리 + workspace 는 복원하지 않음', 
   assert.equal(c.items.length, 2);
   assert.equal(c.items[0].items[0].request.method, 'GET');
   assert.equal(c.items[1].request.url, 'http://x');
-  assert.deepEqual(d.environments[0].ssh, { enabled: true, host: 'h', port: 65535, user: 'u', legacy: false });
+  assert.deepEqual(d.environments[0].ssh, { enabled: true, host: 'h', port: 65535, user: 'u', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true });
   assert.equal(d.history[0].request.method, 'GET');
   assert.equal('workspace' in d, false);
 });
@@ -271,5 +271,5 @@ test('백업 검사: cURL 실행 설정 요약', () => {
   assert.equal(s.requests[0].where, '운영 / 주문 / 조회');
   assert.deepEqual(s.requests[0].notes, ['--proxy http://evil:8080', '-k (SSL 인증서 검사 끔)']);
   assert.match(s.requests[1].where, /^히스토리 \/ POST https:\/\/c/);
-  assert.deepEqual(s.ssh, [{ name: '운영1', server: 'app@10.0.0.1:22' }]);
+  assert.deepEqual(s.ssh, [{ name: '운영1', server: 'app@10.0.0.1:22', notes: [] }]);
 });

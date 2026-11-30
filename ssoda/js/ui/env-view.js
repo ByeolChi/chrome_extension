@@ -4,7 +4,7 @@ import { KVTable } from './kvtable.js';
 import { icon } from './icons.js';
 import { openMenu, confirmDialog, toast } from './overlay.js';
 import { app, SSH_SECRET_TTL_MS } from '../app.js';
-import { normalizeSsh } from '../model.js';
+import { normalizeSsh, sshKeyPathProblem } from '../model.js';
 
 export class EnvironmentView {
   constructor(tab) {
@@ -129,29 +129,105 @@ export class EnvironmentView {
       });
       return el;
     };
+    // 도우미가 없거나 오래된 경우에는 바로 설치할 수 있게 버튼을 같이 보여 준다
+    const HELPER_CODES = ['NO_HOST', 'HOST_FORBIDDEN', 'HOST_EXITED', 'HOST_ERROR', 'NO_NATIVE', 'HOST_OUTDATED', 'TIMEOUT'];
+    const helperBtn = () => h('button.btn.btn-sm.btn-primary', { type: 'button', onclick: () => app.ui.openCurlHelper() }, icon('download', 13), '도우미 설치 / 확인');
+    // 로그인 방식: 비밀번호 / 키 파일 (키 파일은 경로만 저장하고, 키 암호는 비밀번호처럼 메모리에만)
+    const authRow = h('div.ssh-auth', h('span.field-label', '로그인 방식'),
+      ...[['password', '비밀번호'], ['key', '키 파일']].map(([value, label]) => {
+        const r = h('input', { type: 'radio', name: 'ssh-auth-' + env.id, value, checked: s.auth === value });
+        r.addEventListener('change', () => {
+          if (!r.checked) return;
+          s.auth = value;
+          changed();
+          this.build();
+        });
+        return h('label.check', r, h('span', label));
+      }));
     // 비밀번호는 저장하지 않는다. 입력하면 이 탭의 메모리에만 두고, 오래 쓰지 않으면 지운다.
     const pw = h('input.input', {
       type: 'password',
-      value: (app.sshSecret(env) || {}).password || '',
-      placeholder: '저장되지 않음 · 보낼 때 물어봄',
+      value: s.rememberPassword ? (app.sshSecret(env) || {}).password || '' : '',
+      placeholder: s.rememberPassword ? '저장되지 않음 · 보낼 때 물어봄' : '기억하지 않음 · 요청마다 물어봄',
       autocomplete: 'new-password',
+      disabled: !s.rememberPassword,
     });
     const memo = h('div.ssh-memo');
+    const mins = Math.round(SSH_SECRET_TTL_MS / 60000);
+    const what = s.auth === 'key' ? '키 암호' : '비밀번호';
     const renderMemo = () => {
       clear(memo);
       const hit = app.sshSecret(env);
-      const mins = Math.round(SSH_SECRET_TTL_MS / 60000);
-      if (hit) {
-        memo.append(icon('lock', 12), `비밀번호는 디스크에 저장하지 않고 이 탭의 메모리에만 기억 중입니다 (${mins}분 동안 쓰지 않거나 탭을 닫으면 지워짐). `,
+      if (s.auth !== 'key' && !s.rememberPassword) {
+        memo.append(icon('lock', 12), '이 환경은 비밀번호를 기억하지 않습니다. 요청마다 묻고, 요청이 끝나면 SSH 연결을 닫습니다.');
+      } else if (hit && (s.auth === 'key' ? hit.passphrase != null : hit.password != null)) {
+        memo.append(icon('lock', 12), `${what}는 디스크에 저장하지 않고 이 탭의 메모리에만 기억 중입니다 (${mins}분 동안 쓰지 않거나 탭을 닫으면 지워짐). `,
           h('button.link-btn', { type: 'button', onclick: () => { app.forgetSshSecret(env.id); pw.value = ''; renderMemo(); } }, '지금 지우기'));
       } else {
-        memo.append(icon('lock', 12), `비밀번호는 저장하지 않습니다. 처음 보낼 때 묻고, 이 탭의 메모리에만 ${mins}분까지 기억합니다.`);
+        memo.append(icon('lock', 12), s.auth === 'key'
+          ? `키 암호는 저장하지 않습니다. 암호가 걸린 키면 처음 보낼 때 묻고, 이 탭의 메모리에만 ${mins}분까지 기억합니다.`
+          : `비밀번호는 저장하지 않습니다. 처음 보낼 때 묻고, 이 탭의 메모리에만 ${mins}분까지 기억합니다.`);
       }
     };
     pw.addEventListener('input', () => {
-      if (pw.value) app.rememberSshSecret(env, pw.value);
+      if (pw.value) app.rememberSshSecret(env, { password: pw.value });
       else app.forgetSshSecret(env.id);
       renderMemo();
+    });
+    const noRemember = h('input.cb', { type: 'checkbox', checked: !s.rememberPassword });
+    noRemember.addEventListener('change', () => {
+      s.rememberPassword = !noRemember.checked;
+      if (!s.rememberPassword) app.forgetSshSecret(env.id);
+      changed();
+      this.build();
+    });
+
+    // 키 파일 경로 + [키 확인] (암호가 걸렸는지와 공개 키 지문)
+    const keyInput = text('keyPath', '예) C:\\Users\\hong\\.ssh\\id_ed25519');
+    const keyHint = h('div.ssh-keyhint');
+    const showKeyProblem = () => {
+      const p = s.keyPath ? sshKeyPathProblem(s.keyPath) : '';
+      keyHint.className = 'ssh-keyhint' + (p ? ' bad' : '');
+      keyHint.textContent = p;
+    };
+    keyInput.addEventListener('input', showKeyProblem);
+    showKeyProblem();
+    const keyStatus = h('div.ssh-status');
+    const setKeyStatus = (cls, ...children) => {
+      keyStatus.className = 'ssh-status ' + cls;
+      clear(keyStatus);
+      keyStatus.append(...children.filter((c) => c != null));
+    };
+    const keyBtn = h('button.btn.btn-sm', { type: 'button' }, icon('check', 13), '키 확인');
+    keyBtn.addEventListener('click', async () => {
+      keyBtn.disabled = true;
+      setKeyStatus('checking', '확인 중…');
+      try {
+        const r = await app.sshKeyInfoFor(env);
+        if (r.ok) {
+          setKeyStatus('ok', icon('check', 13), r.encrypted ? '암호가 걸린 키입니다. 보낼 때 키 암호를 묻습니다 (저장하지 않음).' : '암호가 없는 키입니다.',
+            r.fingerprint ? h('div.ssh-fp', '공개 키 지문: ' + r.fingerprint) : null,
+            h('div.muted', '서버의 ~/.ssh/authorized_keys 에 이 키의 공개 키가 등록되어 있어야 합니다.'));
+        } else {
+          setKeyStatus('bad', icon('alert', 13), r.message, r.hint ? h('div.muted', r.hint) : null,
+            HELPER_CODES.includes(r.code) ? h('div', helperBtn()) : null);
+        }
+      } finally {
+        keyBtn.disabled = false;
+      }
+    });
+
+    // 서버 질문(키보드 인증·OTP) 받기: 서버가 보낸 글이 Windows 에서는 cmd.exe 를 지나가므로 켤 때 한 번 확인
+    const KBD_WARNING = '이 서버가 보내는 질문 글(예: OTP 인증번호 요청)을 그대로 받아 창으로 보여 줍니다. Windows 에서는 그 글이 PC 의 명령 해석기(cmd.exe)를 지나가므로, 서버가 악의적이면 PC 에서 명령이 실행될 수 있습니다. 회사가 관리하는 서버에서만 켜세요.';
+    const askKbd = () => confirmDialog({ title: '서버 질문 받기', message: KBD_WARNING, okText: '켜기' });
+    const kbd = h('input.cb', { type: 'checkbox', checked: !!s.kbdInteractive });
+    kbd.addEventListener('change', async () => {
+      if (kbd.checked && !(await askKbd())) {
+        kbd.checked = false;
+        return;
+      }
+      s.kbdInteractive = kbd.checked;
+      changed();
     });
     const eye = h('button.icon-btn', { title: '비밀번호 보기', type: 'button' }, icon('eye', 15));
     eye.addEventListener('click', (e) => {
@@ -171,17 +247,28 @@ export class EnvironmentView {
       clear(status);
       status.append(...children.filter((c) => c != null));
     };
-    // 도우미가 없거나 오래된 경우에는 바로 설치할 수 있게 버튼을 같이 보여 준다
-    const HELPER_CODES = ['NO_HOST', 'HOST_FORBIDDEN', 'HOST_EXITED', 'HOST_ERROR', 'NO_NATIVE', 'HOST_OUTDATED', 'TIMEOUT'];
     const failed = (e) => {
       const helper = HELPER_CODES.includes(e.code);
       const legacyBtn = e.code === 'SSH_LEGACY' && !s.legacy
         ? h('button.btn.btn-sm', { type: 'button', onclick: () => { s.legacy = true; changed(); legacy.checked = true; testBtn.click(); } }, '구형 서버 호환 켜고 다시 테스트')
         : null;
+      const kbdBtn = e.code === 'SSH_KBDINT_REQUIRED' && !s.kbdInteractive
+        ? h('button.btn.btn-sm', {
+          type: 'button',
+          onclick: async () => {
+            if (!(await askKbd())) return;
+            s.kbdInteractive = true;
+            kbd.checked = true;
+            changed();
+            testBtn.click();
+          },
+        }, '서버 질문 받기 켜고 다시 테스트')
+        : null;
       setStatus('bad', icon('alert', 13), e.message,
         e.hint ? h('div.muted', e.hint) : null,
-        helper ? h('div', h('button.btn.btn-sm.btn-primary', { type: 'button', onclick: () => app.ui.openCurlHelper() }, icon('download', 13), '도우미 설치 / 확인')) : null,
-        legacyBtn ? h('div', legacyBtn) : null);
+        helper ? h('div', helperBtn()) : null,
+        legacyBtn ? h('div', legacyBtn) : null,
+        kbdBtn ? h('div', kbdBtn) : null);
     };
     const testBtn = h('button.btn.btn-sm', { type: 'button' }, icon('bolt', 13), '연결 테스트');
     testBtn.addEventListener('click', async () => {
@@ -189,7 +276,7 @@ export class EnvironmentView {
       setStatus('checking', '연결 중…');
       try {
         const r = await app.testSshFor(env);
-        pw.value = (app.sshSecret(env) || {}).password || '';
+        if (s.auth !== 'key' && s.rememberPassword) pw.value = (app.sshSecret(env) || {}).password || '';
         renderMemo();
         if (!r) setStatus('', '');
         else if (r.ok) {
@@ -220,20 +307,30 @@ export class EnvironmentView {
       }
     });
 
-    sec.append(
+    const isKey = s.auth === 'key';
+    // DOM 의 append 는 null 을 "null" 글자로 넣으므로 없는 것은 뺀다
+    sec.append(...[
       h('div.ssh-grid',
         field('SSH 서버 주소', text('host', '예) 10.10.1.20')),
         field('포트', text('port', '22', { inputmode: 'numeric' }), '.ssh-port'),
         field('사용자', text('user', '예) deploy')),
-        field('비밀번호', h('div.ssh-pw', pw, eye))),
+        isKey ? field('키 파일', h('div.ssh-pw', keyInput, keyBtn), '.ssh-keyfield') : field('비밀번호', h('div.ssh-pw', pw, eye))),
+      authRow,
+      isKey ? keyHint : null,
+      isKey ? keyStatus : null,
       memo,
+      isKey ? null : h('label.check.ssh-legacy', noRemember, h('span', '비밀번호 기억하지 않기'),
+        h('span.muted', '비밀번호 뒤에 OTP 를 붙여 넣는 서버처럼 매번 다른 값을 넣어야 할 때 켜세요. 요청마다 묻고, 요청이 끝나면 연결을 닫습니다.')),
+      h('label.check.ssh-legacy.ssh-kbd', kbd, h('span', '서버 질문(키보드 인증·OTP) 받기'),
+        h('span.muted', '서버가 비밀번호 대신, 또는 비밀번호 다음에 묻는 질문(OTP 인증번호 등)에 답해야 할 때만 켜세요. 서버가 보낸 글을 그대로 받으므로 회사가 관리하는 서버에서만 켜세요.')),
       h('label.check.ssh-legacy', legacy, h('span', '구형 서버 호환 (ssh-rsa)'),
         h('span.muted', '오래된 서버가 "no matching host key type found" 로 접속을 거부할 때만 켜세요. SHA-1 기반이라 보안이 약합니다.')),
       h('div.ssh-actions', testBtn, forgetBtn),
       status,
       h('div.ssh-help', icon('info', 13),
         h('span', 'URL·헤더·Body 는 SSH 서버에서 보내는 것처럼 동작합니다. 아래 변수에 SSH 서버 기준 주소를 넣어 두고 ',
-          h('code', '{{baseUrl}}/api/...'), ' 처럼 쓰세요. 예) ', h('code', 'baseUrl = http://10.0.0.5:8080'), ' · 서버 자신은 ', h('code', 'http://localhost:8080'))));
+          h('code', '{{baseUrl}}/api/...'), ' 처럼 쓰세요. 예) ', h('code', 'baseUrl = http://10.0.0.5:8080'), ' · 서버 자신은 ', h('code', 'http://localhost:8080'))),
+    ].filter(Boolean));
     return sec;
   }
 

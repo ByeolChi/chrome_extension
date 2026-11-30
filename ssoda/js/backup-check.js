@@ -110,6 +110,12 @@ export function curlSettingsSummary(data) {
   }
   const ssh = (data.environments || [])
     .filter((e) => e.ssh && e.ssh.enabled && e.ssh.host)
-    .map((e) => ({ name: e.name, server: `${e.ssh.user ? e.ssh.user + '@' : ''}${e.ssh.host}:${e.ssh.port}` }));
+    .map((e) => {
+      const s = normalizeSsh(e.ssh);
+      const notes = [];
+      if (s.auth === 'key') notes.push(`키 파일 ${s.keyPath}`);
+      if (s.kbdInteractive) notes.push('서버 질문 켬');
+      return { name: e.name, server: `${s.user ? s.user + '@' : ''}${s.host}:${s.port}`, notes };
+    });
   return { requests, ssh };
 }

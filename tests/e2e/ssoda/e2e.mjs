@@ -146,10 +146,36 @@ const send = (method, params = {}, sessionId) => new Promise((resolve, reject) =
   pending.set(id, { resolve, reject });
   ws.send(JSON.stringify({ id, method, params, sessionId }));
 });
+// 실제 cURL 실행 도우미를 띄우지 않는다: 이 PC 의 Chromium 은 레지스트리(HKCU\Software\Chromium\NativeMessagingHosts)로
+// 사용자가 설치한 도우미를 찾을 수 있고, 회사 백신이 도우미의 SSH 동작에 반응한 적이 있다(2026-11-30).
+// 페이지가 뜨기 전에 chrome.runtime.connectNative 를 "곧바로 끊기는 연결"로 바꾼다. 시험이 필요하면 가짜 도우미로 다시 바꾼다.
+const NATIVE_GUARD = `(() => {
+  try {
+    if (!globalThis.chrome || !chrome.runtime) return;
+    const blocked = (name) => {
+      const disc = [];
+      const port = {
+        name,
+        onMessage: { addListener() {}, removeListener() {} },
+        onDisconnect: { addListener: (f) => { disc.push(f); setTimeout(() => { try { f(); } catch (e) {} }, 0); }, removeListener() {} },
+        postMessage() {},
+        disconnect() {},
+      };
+      return port;
+    };
+    Object.defineProperty(chrome.runtime, 'connectNative', { value: blocked, configurable: true, writable: true });
+    window.__e2eNativeGuard = blocked;
+    window.__e2eNativeBlocked = true;
+  } catch (e) { window.__e2eNativeGuardError = String(e); }
+})();`;
+
 async function openPage(url) {
-  const { targetId } = await send('Target.createTarget', { url });
+  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
   await send('Runtime.enable', {}, sessionId);
+  await send('Page.enable', {}, sessionId);
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: NATIVE_GUARD }, sessionId);
+  await send('Page.navigate', { url }, sessionId);
   return { targetId, sessionId };
 }
 async function ev(page, fn, ...args) {
@@ -165,6 +191,48 @@ async function waitApp(page) {
     await sleep(100);
   }
   throw new Error('app did not boot');
+}
+
+// 가짜 도우미(켜 둔 도우미)를 페이지에 심는다. scenario: { version, features, encrypted, fingerprint, prompt }
+async function fakeHelper(pg, scenario) {
+  await ev(pg, async (sc) => {
+    const runner = await import(chrome.runtime.getURL('js/curl-runner.js'));
+    runner.closeHelperSession();
+    window.__fakeSent = [];
+    const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+    chrome.runtime.connectNative = () => {
+      const ls = [];
+      return {
+        onMessage: { addListener: (f) => ls.push(f), removeListener() {} },
+        onDisconnect: { addListener() {}, removeListener() {} },
+        postMessage(m) {
+          window.__fakeSent.push(m);
+          const reply = (x) => setTimeout(() => ls.forEach((f) => f(x)), 0);
+          if (m.type === 'ping') {
+            reply({ type: 'pong', session: !!m.session, hostVersion: sc.version, platform: 'windows', features: sc.features, curlB64: '', pathB64: '', sshB64: '', sshPathB64: '' });
+          } else if (m.type === 'sshKeyInfo') {
+            reply({ type: 'sshKeyChecked', id: m.id, encrypted: !!sc.encrypted, fingerprintB64: b64(sc.fingerprint || ''), publicKeyB64: '', errB64: '' });
+          } else if (m.type === 'sshTest' && sc.prompt) {
+            reply({ type: 'sshPrompt', id: m.id, n: 1, promptB64: b64(sc.prompt) });
+          } else if (m.type === 'sshAnswer') {
+            window.__fakeAnswer = m;
+            reply(m.cancel
+              ? { type: 'sshError', id: m.id, exitCode: 255, messageB64: b64('u@h: Permission denied (keyboard-interactive).\nssoda: prompt cancelled\n'), pathB64: '' }
+              : { type: 'sshOk', id: m.id, connectMs: 120, logB64: '', fingerprintB64: '', pathB64: '' });
+          }
+        },
+        disconnect() {},
+      };
+    };
+  }, scenario);
+}
+// 가짜 도우미를 떼고 다시 "곧바로 끊기는 연결"로
+async function restoreHelper(pg) {
+  await ev(pg, async () => {
+    const runner = await import(chrome.runtime.getURL('js/curl-runner.js'));
+    runner.closeHelperSession();
+    chrome.runtime.connectNative = window.__e2eNativeGuard;
+  });
 }
 
 const results = [];
@@ -188,6 +256,9 @@ const assert = (cond, msg) => {
 const page = await openPage(APP);
 await waitApp(page);
 console.log(`=== ${label} ===`);
+// 실제 도우미가 뜰 수 있으면 시험하지 않는다
+const guard = await ev(page, () => ({ blocked: window.__e2eNativeBlocked === true, error: window.__e2eNativeGuardError || '' }));
+if (!guard.blocked) throw new Error('connectNative 가짜 막이가 붙지 않았습니다 (실제 도우미가 뜰 수 있어 멈춤): ' + guard.error);
 
 await check('Beautify 가 큰 정수·이스케이프·{{변수}}를 원문 그대로 둠', async () => {
   const r = await ev(page, async (base) => {
@@ -362,7 +433,7 @@ await check('도우미가 구버전(v1.3.1)이면 도우미 창에 새 버전 �
     return { stale, fresh, text };
   });
   assert(r.stale.code === 'HOST_OUTDATED' && !r.fresh.code, JSON.stringify({ stale: r.stale, fresh: r.fresh }));
-  assert(/새 버전\(v2\.0\.0\)/.test(r.text), r.text.slice(0, 200));
+  assert(/새 버전\(v2\.1\.0\)/.test(r.text), r.text.slice(0, 200));
 });
 
 await check('설정의 SSH 연결 유지(분): 처음 10분, 바꾸면 저장되고 켜 둔 도우미 설정에도 바로 반영(0 = 요청마다 새로 접속, 최대 120분)', async () => {
@@ -1636,6 +1707,161 @@ await check('응답 도구: 저장하지 않은 요청은 예제보다 요청 �
   assert(!r.binModal && r.binToast, '바이너리: ' + JSON.stringify(r));
 });
 
+/* ---------------- SSH 확장 (실제 도우미 없이, 화면과 확장 쪽 흐름) ---------------- */
+await check('SSH 확장: 환경 화면 — 로그인 방식(비밀번호·키 파일)·키 경로 안내·비밀번호 기억하지 않기, 서버 질문 받기는 켤 때 경고(취소하면 꺼진 채)', async () => {
+  const r = await ev(page, async () => {
+    const app = window.csApp;
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    const env = app.createEnvironment('SSH확장');
+    env.ssh = { enabled: true, host: '10.0.0.7', port: 22, user: 'deploy' };
+    app.openEnvironment(env.id);
+    await sleep(300);
+    const tab = app.tabs.find((t) => t.type === 'environment' && t.refId === env.id);
+    const el = () => app.views.get(tab.id).el;
+    const labels = () => [...el().querySelectorAll('.ssh-sec .ssh-field .field-label')].map((x) => x.textContent.trim());
+    const radio = (v) => [...el().querySelectorAll('.ssh-auth input[type=radio]')].find((x) => x.value === v);
+    const out = { first: labels(), kbdDefault: el().querySelector('.ssh-kbd input').checked };
+    radio('key').click();
+    await sleep(200);
+    out.afterKey = labels();
+    out.auth = env.ssh.auth;
+    const keyIn = () => [...el().querySelectorAll('.ssh-field')].find((f) => f.textContent.includes('키 파일')).querySelector('input');
+    keyIn().value = '\\\\srv\\share\\id_rsa';
+    keyIn().dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(50);
+    out.uncHint = el().querySelector('.ssh-keyhint').textContent;
+    keyIn().value = 'C:\\Users\\hong\\.ssh\\id_ed25519';
+    keyIn().dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(50);
+    out.okHint = el().querySelector('.ssh-keyhint').textContent;
+    out.keyPath = env.ssh.keyPath;
+    radio('password').click();
+    await sleep(200);
+    [...el().querySelectorAll('.ssh-legacy')].find((l) => l.textContent.includes('비밀번호 기억하지 않기')).querySelector('input').click();
+    await sleep(200);
+    out.remember = env.ssh.rememberPassword;
+    out.pwDisabled = el().querySelector('.ssh-pw input[type=password]').disabled;
+    el().querySelector('.ssh-kbd input').click();
+    await sleep(250);
+    const dlg1 = [...document.querySelectorAll('.modal')].pop();
+    out.warn = dlg1 ? dlg1.innerText : '';
+    [...dlg1.querySelectorAll('button')].find((b) => b.textContent.trim() === '취소').click();
+    await sleep(250);
+    out.afterCancel = { checked: el().querySelector('.ssh-kbd input').checked, saved: env.ssh.kbdInteractive };
+    el().querySelector('.ssh-kbd input').click();
+    await sleep(250);
+    const dlg2 = [...document.querySelectorAll('.modal')].pop();
+    [...dlg2.querySelectorAll('button')].find((b) => b.textContent.trim() === '켜기').click();
+    await sleep(250);
+    out.afterOk = env.ssh.kbdInteractive;
+    await app.store.flush();
+    const st = await chrome.storage.local.get('environments');
+    out.stored = st.environments.find((e) => e.id === env.id).ssh;
+    return out;
+  });
+  assert(r.first.includes('비밀번호') && !r.first.includes('키 파일') && r.kbdDefault === false, JSON.stringify(r.first));
+  assert(r.afterKey.includes('키 파일') && !r.afterKey.includes('비밀번호') && r.auth === 'key', JSON.stringify(r.afterKey));
+  assert(/네트워크 경로/.test(r.uncHint) && r.okHint === '' && r.keyPath === 'C:\\Users\\hong\\.ssh\\id_ed25519', JSON.stringify(r));
+  assert(r.remember === false && r.pwDisabled === true, `기억하지 않기 ${r.remember} · 칸 꺼짐 ${r.pwDisabled}`);
+  assert(/cmd\.exe/.test(r.warn) && /회사가 관리하는 서버/.test(r.warn), r.warn);
+  assert(r.afterCancel.checked === false && r.afterCancel.saved === false && r.afterOk === true, JSON.stringify(r));
+  assert(r.stored.auth === 'password' && r.stored.keyPath === 'C:\\Users\\hong\\.ssh\\id_ed25519' && r.stored.kbdInteractive === true && r.stored.rememberPassword === false, JSON.stringify(r.stored));
+});
+
+await check('SSH 확장: [키 확인] — 암호가 걸린 키는 지문과 "보낼 때 키 암호를 묻습니다", 옛 도우미(2.0.0)면 키 파일 로그인을 지원하지 않는다며 설치 안내', async () => {
+  await fakeHelper(page, { version: '2.1.0', features: ['kbdOptIn', 'key', 'prompt'], encrypted: true, fingerprint: '256 SHA256:e2eKEY hong@pc (ED25519)' });
+  try {
+    const r = await ev(page, async () => {
+      const app = window.csApp;
+      const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+      const keep = app.ui.helperStatus;
+      try {
+        app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.1.0', features: ['kbdOptIn', 'key', 'prompt'] });
+        const env = app.createEnvironment('키확인');
+        env.ssh = { enabled: true, host: '10.0.0.8', port: 22, user: 'deploy', auth: 'key', keyPath: 'C:\\Users\\hong\\.ssh\\id_ed25519' };
+        app.openEnvironment(env.id);
+        await sleep(300);
+        const tab = app.tabs.find((t) => t.type === 'environment' && t.refId === env.id);
+        const el = app.views.get(tab.id).el;
+        const btn = [...el.querySelectorAll('.ssh-pw button')].find((b) => b.textContent.includes('키 확인'));
+        btn.click();
+        await sleep(400);
+        const ok = el.querySelectorAll('.ssh-status')[0].innerText;
+        const asked = window.__fakeSent.filter((m) => m.type === 'sshKeyInfo').map((m) => m.ssh);
+        app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.0.0', features: [] });
+        btn.click();
+        await sleep(300);
+        const old = el.querySelectorAll('.ssh-status')[0];
+        return { ok, asked, oldText: old.innerText, oldBtn: [...old.querySelectorAll('button')].some((b) => b.textContent.includes('도우미 설치')) };
+      } finally {
+        app.ui.helperStatus = keep;
+      }
+    });
+    assert(/암호가 걸린 키/.test(r.ok) && /SHA256:e2eKEY/.test(r.ok), r.ok);
+    assert(r.asked.length === 1 && r.asked[0].keyPath === 'C:\\Users\\hong\\.ssh\\id_ed25519' && !('keyPassphrase' in r.asked[0]), JSON.stringify(r.asked));
+    assert(/키 파일 로그인을 지원하지 않습니다/.test(r.oldText) && r.oldBtn, r.oldText);
+  } finally {
+    await restoreHelper(page);
+  }
+});
+
+await check('SSH 확장: 서버 질문 — 연결 테스트 중 서버가 물으면 창에 글자 그대로 보이고(꺾쇠도 글자), 입력한 답을 도우미로 돌려줌', async () => {
+  await fakeHelper(page, { version: '2.1.0', features: ['kbdOptIn', 'key', 'prompt'], prompt: '(deploy@10.0.0.7) <b>OTP</b> 인증번호: ' });
+  try {
+    const r = await ev(page, async () => {
+      const app = window.csApp;
+      const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+      const keep = app.ui.helperStatus;
+      try {
+        app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.1.0', features: ['kbdOptIn', 'key', 'prompt'] });
+        const env = app.createEnvironment('OTP');
+        env.ssh = { enabled: true, host: '10.0.0.7', port: 22, user: 'deploy', kbdInteractive: true };
+        app.rememberSshSecret(env, { password: 'pw-e2e' });
+        const p = app.testSshFor(env);
+        let dlg = null;
+        for (let i = 0; i < 40 && !dlg; i++) {
+          await sleep(100);
+          dlg = [...document.querySelectorAll('.modal')].find((m) => m.innerText.includes('SSH 서버가 묻습니다'));
+        }
+        if (!dlg) return { noDialog: true, sent: window.__fakeSent.map((m) => m.type) };
+        const shown = dlg.querySelector('.ask-prompt-text').textContent;
+        const bold = !!dlg.querySelector('.ask-prompt-text b');
+        dlg.querySelector('input[aria-label="답"]').value = '135790';
+        [...dlg.querySelectorAll('button')].find((b) => b.textContent.trim() === '보내기').click();
+        const res = await p;
+        return { shown, bold, ok: !!(res && res.ok), answer: window.__fakeAnswer, test: window.__fakeSent.find((m) => m.type === 'sshTest') };
+      } finally {
+        app.ui.helperStatus = keep;
+      }
+    });
+    assert(!r.noDialog, '질문 창이 뜨지 않음: ' + JSON.stringify(r.sent));
+    assert(r.shown === '(deploy@10.0.0.7) <b>OTP</b> 인증번호:' && r.bold === false, JSON.stringify(r));
+    assert(r.ok === true, '연결 테스트 실패');
+    assert(r.answer && Buffer.from(r.answer.answerB64, 'base64').toString() === '135790' && r.answer.n === 1, JSON.stringify(r.answer));
+    assert(r.test.ssh.kbdInteractive === true && r.test.ssh.password === 'pw-e2e', JSON.stringify(r.test.ssh));
+  } finally {
+    await restoreHelper(page);
+  }
+});
+
+await check('SSH 확장: 백업 복원 확인창의 SSH 환경 줄에 키 파일과 서버 질문 켬', async () => {
+  const backup = { app: 'ssoda', version: 1, data: { environments: [{ id: 'e9', name: '운영9', variables: [], ssh: { enabled: true, host: '10.0.0.9', port: 22, user: 'app', auth: 'key', keyPath: 'C:\\k\\id', kbdInteractive: true } }], settings: {} } };
+  const out = await ev(page, async (text) => {
+    document.querySelector('.topbar button[title^="가져오기"]').click();
+    await new Promise((res) => setTimeout(res, 300));
+    document.querySelector('textarea.import-ta').value = text;
+    [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '가져오기').click();
+    await new Promise((res) => setTimeout(res, 400));
+    const dlg = [...document.querySelectorAll('.modal')].pop();
+    const t = dlg.innerText;
+    [...dlg.querySelectorAll('button')].find((b) => b.textContent.trim() === '취소').click();
+    await new Promise((res) => setTimeout(res, 200));
+    document.querySelectorAll('.modal-backdrop').forEach((b) => b.querySelector('.modal-x') && b.querySelector('.modal-x').click());
+    return t;
+  }, JSON.stringify(backup));
+  assert(/app@10\.0\.0\.9:22 · 키 파일 C:\\k\\id · 서버 질문 켬/.test(out), out.slice(0, 300));
+});
+
 await check('앱 탭을 하나 더 열면 먼저 열린 탭은 저장을 멈추고 안내를 띄움', async () => {
   await ev(page, async () => {
     window.csApp.store.state.globals.variables.push({ id: 'g1', key: 'before', value: '1', enabled: true, description: '' });
@@ -1673,7 +1899,12 @@ server.close();
 try { await send('Browser.close'); } catch (e) { /* */ }
 chrome.kill();
 await sleep(500);
-fs.rmSync(PROFILE, { recursive: true, force: true });
+// Chromium 이 늦게 끝나 프로필 파일을 쥐고 있으면(Windows EPERM) 잠시 뒤 다시 지운다. 못 지워도 결과는 그대로 알린다
+try {
+  fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+} catch (e) {
+  console.log(`(시험 프로필 폴더를 지우지 못함: ${e.code} ${PROFILE})`);
+}
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${label}: ${results.length - failed}/${results.length} 통과`);
 process.exit(failed ? 1 : 0);

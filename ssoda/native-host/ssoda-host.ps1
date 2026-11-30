@@ -13,10 +13,14 @@
 #    "session":true and keeps running while the Ssoda tab is open. Every message then carries an "id",
 #    requests run side by side, {"type":"cancel","id"} stops one, and an SSH tunnel stays open for
 #    "keepMs" after its last request, so the next request to the same server uses it again.
+# Helper 2.1: keyboard-interactive only for environments that turn on "server questions" (its prompt text comes from the
+# server and reaches askpass.cmd through cmd.exe), key file login (IdentityFile, the passphrase in place of the password),
+# "sshKeyInfo" (does the key need a passphrase, its fingerprint) and, in a session, server questions relayed to the
+# extension ("sshPrompt" / "sshAnswer"). The pong lists them in "features".
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$HostVersion = '2.0.0'
+$HostVersion = '2.1.0'
 $script:stdin = [Console]::OpenStandardInput()
 $script:stdout = [Console]::OpenStandardOutput()
 $script:utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -145,6 +149,46 @@ function Get-SshTarget($cfg) {
   return @{ Host = $h; User = $u; Port = $port; Key = $key }
 }
 
+# Key file login: check the path sent by the extension before touching the file. Returns the full path.
+# A network path (\\server\share) is refused: opening it would send this user's Windows credentials (NTLM) to that server.
+function Test-SshKeyPath([string]$p) {
+  $p = ([string]$p).Trim()
+  if (-not $p) { throw 'key file path is empty' }
+  if ($p -match '^[\\/]{2}') { throw 'network paths are not allowed for the key file' }
+  if ($p -match '["%\r\n]') { throw 'the key file path contains a character that is not allowed (" % or a line break)' }
+  if ($p -match '^~[\\/]') { $p = Join-Path $env:USERPROFILE $p.Substring(2) }
+  if ($p -notmatch '^[A-Za-z]:[\\/]') { throw 'the key file path must be a full path (for example C:\Users\me\.ssh\id_ed25519)' }
+  $full = [IO.Path]::GetFullPath($p)
+  if ($full -match '^[\\/]{2}') { throw 'network paths are not allowed for the key file' }
+  if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw ('key file not found: ' + $full) }
+  if ((Get-Item -LiteralPath $full).Length -gt 65536) { throw ('the key file is too large to be an SSH private key: ' + $full) }
+  return $full
+}
+
+# ssh -o options for the login method. Keyboard-interactive is used only when the environment turns it on:
+# its prompt text comes from the server and reaches SSH_ASKPASS (askpass.cmd) through cmd.exe.
+function Get-SshAuthArgs($cfg) {
+  $kbd = [bool]$cfg.kbdInteractive
+  $kbdOpt = 'KbdInteractiveAuthentication=no'
+  if ($kbd) { $kbdOpt = 'KbdInteractiveAuthentication=yes' }
+  if ([string]$cfg.auth -eq 'key') {
+    $key = Test-SshKeyPath ([string]$cfg.keyPath)
+    $pref = 'PreferredAuthentications=publickey'
+    if ($kbd) { $pref = 'PreferredAuthentications=publickey,keyboard-interactive' }
+    return @('-o', 'PubkeyAuthentication=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+      '-o', ('IdentityFile="' + $key + '"'), '-o', $kbdOpt, '-o', $pref)
+  }
+  $pref = 'PreferredAuthentications=password'
+  if ($kbd) { $pref = 'PreferredAuthentications=keyboard-interactive,password' }
+  return @('-o', 'PubkeyAuthentication=no', '-o', $kbdOpt, '-o', $pref)
+}
+
+# The secret ssh asks for: the key's passphrase with a key file, otherwise the password
+function Get-SshSecret($cfg) {
+  if ([string]$cfg.auth -eq 'key') { return [string]$cfg.keyPassphrase }
+  return [string]$cfg.password
+}
+
 # ssh arguments for a tunnel with a SOCKS5 proxy on 127.0.0.1:<port> ($t: Get-SshTarget)
 function Get-SshArgs($cfg, $t, [string]$conf, [int]$port) {
   # The path is quoted for OpenSSH: unquoted, a space in it (C:\Users\Hong Gildong\...) splits it into two file names,
@@ -153,8 +197,8 @@ function Get-SshArgs($cfg, $t, [string]$conf, [int]$port) {
     '-F', $conf, '-N', '-T', '-D', ('127.0.0.1:' + $port), '-p', [string]$t.Port, '-l', $t.User,
     '-o', 'StrictHostKeyChecking=yes', '-o', ('UserKnownHostsFile="' + $script:knownHosts + '"'),
     '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
-    '-o', 'NumberOfPasswordPrompts=1', '-o', 'PubkeyAuthentication=no', '-o', 'GSSAPIAuthentication=no',
-    '-o', 'PreferredAuthentications=keyboard-interactive,password')
+    '-o', 'NumberOfPasswordPrompts=1', '-o', 'GSSAPIAuthentication=no')
+  $argv += Get-SshAuthArgs $cfg
   if ($cfg.legacy) {
     # Old servers (OpenSSH < 7.2) only offer SHA-1 'ssh-rsa' host keys; enabled per environment by the user
     $argv += @('-o', 'HostKeyAlgorithms=+ssh-rsa', '-o', 'KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1')
@@ -187,8 +231,10 @@ function Start-SshTunnel($cfg) {
   if (-not $ssh) { throw 'ssh.exe not found. Windows 10 (1809+) and Windows 11 include the OpenSSH client (Settings > Optional features > OpenSSH Client).' }
   $t = Get-SshTarget $cfg
   New-Item -ItemType Directory -Path (Split-Path -Parent $script:knownHosts) -Force | Out-Null
+  # A bad key path stops here, before any secret is written to disk
+  if ([string]$cfg.auth -eq 'key') { [void](Test-SshKeyPath ([string]$cfg.keyPath)) }
   $pw = Join-Path $script:work 'SSH_PW'
-  [IO.File]::WriteAllText($pw, [string]$cfg.password, $script:utf8)
+  [IO.File]::WriteAllText($pw, (Get-SshSecret $cfg), $script:utf8)
   $askpass = Join-Path $script:work 'askpass.cmd'
   [IO.File]::WriteAllText($askpass, "@type `"%~dp0SSH_PW`"`r`n", (New-Object System.Text.ASCIIEncoding))
   # Empty config file: the user's ~/.ssh/config must not change how the tunnel is opened
@@ -318,6 +364,25 @@ function Add-TrustedHostKeys($cfg, [string]$keys) {
   New-Item -ItemType Directory -Path (Split-Path -Parent $script:knownHosts) -Force | Out-Null
   [IO.File]::AppendAllText($script:knownHosts, (($lines | ForEach-Object { $_.Trim() }) -join "`n") + "`n", (New-Object System.Text.ASCIIEncoding))
   return $lines.Count
+}
+
+# Whether the key file needs a passphrase, and its public key fingerprint (no passphrase is sent anywhere).
+# Returns the JSON fields of an "sshKeyChecked" reply.
+function Get-SshKeyInfo($cfg) {
+  $key = Test-SshKeyPath ([string]$cfg.keyPath)
+  $kg = Find-SshTool 'ssh-keygen.exe'
+  $r = Invoke-Curl $kg @('-y', '-P', '', '-f', $key) 15000
+  $encrypted = ($r.Exit -ne 0) -and ([string]$r.Err -match 'passphrase')
+  $pub = ''
+  $err = ''
+  if ($r.Exit -eq 0) { $pub = ([string]$r.Out).Trim() }
+  elseif (-not $encrypted) {
+    $err = ([string]$r.Err).Trim()
+    if (-not $err) { $err = 'ssh-keygen failed' }
+  }
+  $f = Invoke-Curl $kg @('-l', '-f', $key) 15000
+  $fp = ([string]$f.Out).Trim()
+  return ('"encrypted":' + ([string]$encrypted).ToLower() + ',"fingerprintB64":"' + (To-B64Text $fp) + '","publicKeyB64":"' + (To-B64Text $pub) + '","errB64":"' + (To-B64Text $err) + '"')
 }
 
 function Send-SshError($res) {
@@ -480,7 +545,8 @@ function Send-Pong($msg, [string]$id, [bool]$session) {
   }
   $s = '{"type":"pong"'
   if ($id) { $s += ',"id":"' + $id + '"' }
-  $s += ',"hostVersion":"' + $HostVersion + '","platform":"windows","curlB64":"' + (To-B64Text $ver) + '","pathB64":"' + (To-B64Text $curl) +
+  # features: what this helper can do (the extension turns features on by this list, not by the version)
+  $s += ',"hostVersion":"' + $HostVersion + '","platform":"windows","features":["kbdOptIn","key","prompt"],"curlB64":"' + (To-B64Text $ver) + '","pathB64":"' + (To-B64Text $curl) +
     '","sshB64":"' + (To-B64Text $sshVer) + '","sshPathB64":"' + (To-B64Text $ssh) + '"'
   if ($session) { $s += ',"session":true' }
   Send-Json ($s + '}')
@@ -531,6 +597,10 @@ function Invoke-OneShot($msg) {
     elseif ($type -eq 'sshForget') {
       $n = Forget-SshHost $msg.ssh
       Send-Json ('{"type":"sshForgot","removed":' + [int]$n + '}')
+      $done = $true
+    }
+    elseif ($type -eq 'sshKeyInfo') {
+      Send-Json ('{"type":"sshKeyChecked",' + (Get-SshKeyInfo $msg.ssh) + '}')
       $done = $true
     }
     if (-not $done) {
@@ -630,9 +700,14 @@ function Start-CsProc([string]$file, [string[]]$argv, [string]$dir, [bool]$noPro
 # Same server, user, password and legacy setting -> same tunnel. The password is kept only as a hash.
 function Get-CsTunnelKey($cfg) {
   $t = Get-SshTarget $cfg
+  # Login method, key file and keyboard-interactive are part of the key: a tunnel opened one way is not reused another way
+  $auth = 'password'
+  $keyPath = ''
+  if ([string]$cfg.auth -eq 'key') { $auth = 'key'; $keyPath = ([string]$cfg.keyPath).Trim() }
+  $secrets = [string]$cfg.password + [char]0 + [string]$cfg.keyPassphrase
   $sha = [Security.Cryptography.SHA256]::Create()
-  try { $h = [BitConverter]::ToString($sha.ComputeHash($script:utf8.GetBytes([string]$cfg.password))) } finally { $sha.Dispose() }
-  return ($t.User + '@' + $t.Key + '|' + [string][bool]$cfg.legacy + '|' + $h)
+  try { $h = [BitConverter]::ToString($sha.ComputeHash($script:utf8.GetBytes($secrets))) } finally { $sha.Dispose() }
+  return ($t.User + '@' + $t.Key + '|' + [string][bool]$cfg.legacy + '|' + $auth + '|' + $keyPath + '|' + [string][bool]$cfg.kbdInteractive + '|' + $h)
 }
 
 # The open tunnel to this server (or the one still connecting), otherwise a new one. $fresh: always a new connection.
@@ -646,6 +721,33 @@ function Get-CsTunnel($cfg, [bool]$fresh) {
   return (New-CsTunnel $cfg $key)
 }
 
+# Server questions (keyboard-interactive, e.g. an OTP code) relayed to the extension. Used only when the environment turns
+# "server questions" on. ssh starts SSH_ASKPASS once per question: this askpass writes the question to PROMPT and waits
+# (up to about 3 minutes) for the helper to write ANSWER (or ABORT). The helper answers ssh's own password / passphrase
+# questions itself and sends the others to the extension ("sshPrompt"), which answers with "sshAnswer".
+# Note: ssh hands the question text to this .cmd through cmd.exe, which is why the setting is off by default.
+$script:relayAskpass = (@(
+    '@echo off',
+    'setlocal DisableDelayedExpansion',
+    'set "SSODA_Q=%~1"',
+    'setlocal EnableDelayedExpansion',
+    '>"%~dp0PROMPT.tmp" (echo(!SSODA_Q!)',
+    'move /y "%~dp0PROMPT.tmp" "%~dp0PROMPT" >nul',
+    'set /a SSODA_N=0',
+    ':wait',
+    'if exist "%~dp0ANSWER" goto answer',
+    'if exist "%~dp0ABORT" exit /b 1',
+    'set /a SSODA_N+=1',
+    'if !SSODA_N! gtr 180 exit /b 1',
+    'ping -n 2 127.0.0.1 >nul',
+    'goto wait',
+    ':answer',
+    'type "%~dp0ANSWER"',
+    'del /q "%~dp0PROMPT" >nul 2>&1',
+    'del /q "%~dp0ANSWER" >nul 2>&1',
+    'exit /b 0'
+  ) -join "`r`n") + "`r`n"
+
 function New-CsTunnel($cfg, [string]$key) {
   $ssh = Find-Ssh
   if (-not $ssh) { throw 'ssh.exe not found. Windows 10 (1809+) and Windows 11 include the OpenSSH client (Settings > Optional features > OpenSSH Client).' }
@@ -654,10 +756,18 @@ function New-CsTunnel($cfg, [string]$key) {
   $dir = Join-Path $script:work ('t' + $script:seq)
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
   New-Item -ItemType Directory -Path (Split-Path -Parent $script:knownHosts) -Force | Out-Null
+  # A bad key path stops here, before any secret is written to disk
+  if ([string]$cfg.auth -eq 'key') { [void](Test-SshKeyPath ([string]$cfg.keyPath)) }
+  $relay = [bool]$cfg.kbdInteractive
   $pw = Join-Path $dir 'SSH_PW'
-  [IO.File]::WriteAllText($pw, [string]$cfg.password, $script:utf8)
   $askpass = Join-Path $dir 'askpass.cmd'
-  [IO.File]::WriteAllText($askpass, "@type `"%~dp0SSH_PW`"`r`n", (New-Object System.Text.ASCIIEncoding))
+  if ($relay) {
+    # No secret file: the helper keeps the password / passphrase in memory and writes ANSWER only while ssh asks
+    [IO.File]::WriteAllText($askpass, $script:relayAskpass, (New-Object System.Text.ASCIIEncoding))
+  } else {
+    [IO.File]::WriteAllText($pw, (Get-SshSecret $cfg), $script:utf8)
+    [IO.File]::WriteAllText($askpass, "@type `"%~dp0SSH_PW`"`r`n", (New-Object System.Text.ASCIIEncoding))
+  }
   # Empty config file: the user's ~/.ssh/config must not change how the tunnel is opened
   $conf = Join-Path $dir 'ssh_config'
   [IO.File]::WriteAllText($conf, '', (New-Object System.Text.ASCIIEncoding))
@@ -691,9 +801,117 @@ function New-CsTunnel($cfg, [string]$key) {
     Retired = $false
     Exit = 0
     Err = ''
+    # server question relay (see $script:relayAskpass)
+    Relay = $relay
+    Password = ''
+    Passphrase = ''
+    PwUsed = $false
+    PassUsed = $false
+    PromptN = 0
+    PromptText = ''
+    PromptJob = $null
+    Waiting = $false
+    WaitSince = [int64]0
+    AnswerPending = $false
+    Cancelled = $false
+    Deadline = [int64]25000
+  }
+  if ($relay) {
+    $t.Password = [string]$cfg.password
+    if ([string]$cfg.auth -eq 'key') { $t.Password = ''; $t.Passphrase = [string]$cfg.keyPassphrase }
   }
   $script:tunnels[$t.Seq] = $t
   return $t
+}
+
+# The question ssh is asking (written by the relay askpass). cmd writes it in the console code page.
+function Read-CsPromptText([string]$file) {
+  $bytes = [IO.File]::ReadAllBytes($file)
+  $enc = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+  $s = $enc.GetString($bytes).TrimEnd("`r", "`n")
+  if ($s.Length -gt 1000) { $s = $s.Substring(0, 1000) }
+  return $s
+}
+
+# Hand an answer to the waiting askpass (written then renamed, so it never reads half a file)
+function Write-CsAnswer($t, [string]$answer) {
+  $tmp = Join-Path $t.Dir 'ANSWER.tmp'
+  [IO.File]::WriteAllText($tmp, $answer, $script:utf8)
+  Move-Item -LiteralPath $tmp -Destination (Join-Path $t.Dir 'ANSWER') -Force
+  $t.AnswerPending = $true
+}
+
+# Stop the waiting askpass and the login (the question was cancelled or nobody is left to answer it)
+function Stop-CsPrompt($t) {
+  $t.Waiting = $false
+  $t.PromptJob = $null
+  $t.Cancelled = $true
+  try { [IO.File]::WriteAllText((Join-Path $t.Dir 'ABORT'), '', (New-Object System.Text.ASCIIEncoding)) } catch { }
+  if (-not $t.Proc.HasExited) { try { $t.Proc.Kill() } catch { } }
+}
+
+# A request waiting for this tunnel that can show the question (not $except)
+function Find-CsPromptJob($t, [string]$except) {
+  foreach ($job in @($script:jobs.Values)) {
+    if ($job.Id -ne $except -and $job.Tunnel -and $job.Tunnel.Seq -eq $t.Seq -and ($job.Kind -eq 'test' -or $job.State -eq 'tunnel')) { return $job }
+  }
+  return $null
+}
+
+function Send-CsPrompt($t, $job) {
+  $t.Waiting = $true
+  $t.WaitSince = $t.Sw.ElapsedMilliseconds
+  $t.PromptJob = $job.Id
+  Send-CsReply $job.Id 'sshPrompt' ('"n":' + $t.PromptN + ',"promptB64":"' + (To-B64Text $t.PromptText) + '"')
+}
+
+# A new question from ssh: answer the password / passphrase ourselves (once each), ask the extension for the rest
+function Update-CsPrompt($t) {
+  if (-not $t.Relay -or $t.Waiting -or $t.Cancelled) { return }
+  if ($t.AnswerPending) {
+    if (Test-Path -LiteralPath (Join-Path $t.Dir 'ANSWER')) { return }
+    $t.AnswerPending = $false
+  }
+  $file = Join-Path $t.Dir 'PROMPT'
+  if (-not (Test-Path -LiteralPath $file)) { return }
+  $text = Read-CsPromptText $file
+  $t.PromptN++
+  $t.PromptText = $text
+  if ($text -match 'passphrase for key' -and $t.Passphrase -ne '' -and -not $t.PassUsed) {
+    $t.PassUsed = $true
+    Write-CsAnswer $t $t.Passphrase
+    return
+  }
+  if ($text -match 'password' -and $t.Password -ne '' -and -not $t.PwUsed) {
+    $t.PwUsed = $true
+    Write-CsAnswer $t $t.Password
+    return
+  }
+  $job = Find-CsPromptJob $t ''
+  if (-not $job) { Stop-CsPrompt $t; return }
+  Send-CsPrompt $t $job
+}
+
+# The request that was showing the question has ended: show it through another waiting request, or stop
+function Move-CsPrompt($t, [string]$endedId) {
+  $job = Find-CsPromptJob $t $endedId
+  if ($job) { Send-CsPrompt $t $job } else { Stop-CsPrompt $t }
+}
+
+# {"type":"sshAnswer","id","n","answerB64"} or {..., "cancel":true}
+function Invoke-CsAnswer($msg) {
+  $id = [string]$msg.id
+  foreach ($t in @($script:tunnels.Values)) {
+    if ($t.Relay -and $t.Waiting -and $t.PromptJob -eq $id -and $t.PromptN -eq [int]$msg.n) {
+      if ($msg.cancel -eq $true) { Stop-CsPrompt $t; return }
+      $t.Waiting = $false
+      $t.PromptJob = $null
+      Write-CsAnswer $t ($script:utf8.GetString([Convert]::FromBase64String([string]$msg.answerB64)))
+      # A push approval or a slow server may take a while after the answer
+      $t.Deadline = $t.Sw.ElapsedMilliseconds + 120000
+      return
+    }
+  }
 }
 
 # ssh's messages, line by line (each request gets the lines written while it ran)
@@ -722,11 +940,19 @@ function Get-CsLogSince($t, [int64]$mark) {
   return $s.Substring([int]$i)
 }
 
+function Remove-CsSecrets($t) {
+  Remove-Item -LiteralPath $t.Pw -Force -ErrorAction SilentlyContinue
+  foreach ($n in @('ANSWER', 'ANSWER.tmp', 'PROMPT', 'PROMPT.tmp')) { Remove-Item -LiteralPath (Join-Path $t.Dir $n) -Force -ErrorAction SilentlyContinue }
+  $t.Password = ''
+  $t.Passphrase = ''
+}
+
 function Set-CsTunnelReady($t) {
   $t.State = 'ready'
   $t.Ms = [int]$t.Sw.ElapsedMilliseconds
   $t.Idle.Restart()
-  Remove-Item -LiteralPath $t.Pw -Force -ErrorAction SilentlyContinue
+  $t.Waiting = $false
+  Remove-CsSecrets $t
 }
 
 function Set-CsTunnelFailed($t, [string]$fallback) {
@@ -738,10 +964,13 @@ function Set-CsTunnelFailed($t, [string]$fallback) {
   }
   $t.Err = $t.Log.ToString()
   if (-not $t.Err.Trim() -and $fallback) { $t.Err = $fallback }
+  # The extension shows "the question was not answered" instead of a login failure
+  if ($t.Cancelled) { $t.Err += "`nssoda: prompt cancelled`n" }
   try { $t.Exit = $t.Proc.ExitCode } catch { $t.Exit = -1 }
   $t.State = 'failed'
+  $t.Waiting = $false
   if ($t.Probe) { try { $t.ProbeClient.Close() } catch { }; $t.Probe = $null }
-  Remove-Item -LiteralPath $t.Pw -Force -ErrorAction SilentlyContinue
+  Remove-CsSecrets $t
 }
 
 function Close-CsTunnel($t) {
@@ -768,7 +997,12 @@ function Exit-CsTunnel($t, $keepMs) {
 # The SOCKS port opens only after ssh has logged in, so a connection to it means the tunnel is ready
 function Update-CsStarting($t) {
   if ($t.Proc.HasExited) { Set-CsTunnelFailed $t ''; return }
-  if ($t.Sw.ElapsedMilliseconds -ge 25000) { Set-CsTunnelFailed $t 'ssh: connection timed out'; return }
+  Update-CsPrompt $t
+  if ($t.Waiting) {
+    # The user is answering a server question: no connect time limit, but give up together with the askpass (about 3 minutes)
+    if (($t.Sw.ElapsedMilliseconds - $t.WaitSince) -ge 200000) { Stop-CsPrompt $t; Set-CsTunnelFailed $t 'ssh: the server question was not answered'; return }
+  }
+  elseif ($t.Sw.ElapsedMilliseconds -ge $t.Deadline) { Set-CsTunnelFailed $t 'ssh: connection timed out'; return }
   if ($t.Probe -and $t.Probe.IsCompleted) {
     $ok = ($t.Probe.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) -and $t.ProbeClient.Connected
     try { $t.ProbeClient.Close() } catch { }
@@ -1044,6 +1278,8 @@ function Update-CsScan($job) {
 function Close-CsJob($job) {
   if ($job.Proc) { try { if (-not $job.Proc.HasExited) { $job.Proc.Kill() } } catch { } }
   if ($job.Tunnel) {
+    # This request was showing a server question: hand it to another waiting request, or stop the login
+    if ($job.Tunnel.Relay -and $job.Tunnel.Waiting -and $job.Tunnel.PromptJob -eq $job.Id) { Move-CsPrompt $job.Tunnel $job.Id }
     Exit-CsTunnel $job.Tunnel $job.KeepMs
     $job.Tunnel = $null
   }
@@ -1101,6 +1337,8 @@ function Invoke-CsMessage($msg) {
       Close-CsHostTunnels $msg.ssh
       Send-CsReply $id 'sshForgot' ('"removed":' + [int]$n)
     }
+    elseif ($type -eq 'sshKeyInfo') { Send-CsReply $id 'sshKeyChecked' (Get-SshKeyInfo $msg.ssh) }
+    elseif ($type -eq 'sshAnswer') { Invoke-CsAnswer $msg }
     elseif ($type -eq 'ping') { Send-Pong $msg $id $true }
     else { throw ('unknown message type: ' + $type) }
   }

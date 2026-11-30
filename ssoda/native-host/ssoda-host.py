@@ -29,7 +29,11 @@ import tempfile
 import threading
 import time
 
-HOST_VERSION = '2.0.0'
+HOST_VERSION = '2.1.0'
+# What this helper can do (the extension turns features on by this list, not by the version).
+# kbdOptIn: keyboard-interactive only when the environment turns it on; key: key file login.
+# (The ps1 helper also relays server questions to the extension: 'prompt'.)
+FEATURES = ['kbdOptIn', 'key']
 NAME_RE = re.compile(r'^[A-Za-z0-9_]{1,40}$')
 STDIN = sys.stdin.buffer
 STDOUT = sys.stdout.buffer
@@ -117,6 +121,75 @@ def ssh_target(cfg):
     return {'host': host, 'user': user, 'port': port, 'key': key}
 
 
+KEY_FILE_MAX = 65536
+
+
+def key_path_problem(p):
+    """Check a key file path sent by the extension before touching the file. '' means it looks fine.
+    A network path (\\\\server\\share) is refused: opening it would send this user's credentials to that server."""
+    p = str(p or '').strip()
+    if not p:
+        return 'key file path is empty'
+    if re.match(r'^[\\/]{2}', p):
+        return 'network paths are not allowed for the key file'
+    if re.search(r'["%\r\n]', p):
+        return 'the key file path contains a character that is not allowed (" % or a line break)'
+    if not re.match(r'^(?:[A-Za-z]:[\\/]|/|~[\\/])', p):
+        return 'the key file path must be a full path'
+    return ''
+
+
+def resolve_key_path(p):
+    """The full path of an existing key file (a regular file of at most 64 KB). Raises ValueError otherwise."""
+    problem = key_path_problem(p)
+    if problem:
+        raise ValueError(problem)
+    full = os.path.abspath(os.path.expanduser(str(p).strip()))
+    if not os.path.isfile(full):
+        raise ValueError('key file not found: ' + full)
+    if os.path.getsize(full) > KEY_FILE_MAX:
+        raise ValueError('the key file is too large to be an SSH private key: ' + full)
+    return full
+
+
+def ssh_auth_opts(auth, kbd, key_path=''):
+    """ssh -o options for the login method. Keyboard-interactive (where the server sends the prompt text) is used only
+    when the environment turns it on."""
+    kbd_opt = 'KbdInteractiveAuthentication=' + ('yes' if kbd else 'no')
+    if auth == 'key':
+        return ['-o', 'PubkeyAuthentication=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+                '-o', 'IdentityFile="%s"' % key_path, '-o', kbd_opt,
+                '-o', 'PreferredAuthentications=' + ('publickey,keyboard-interactive' if kbd else 'publickey')]
+    return ['-o', 'PubkeyAuthentication=no', '-o', kbd_opt,
+            '-o', 'PreferredAuthentications=' + ('keyboard-interactive,password' if kbd else 'password')]
+
+
+def auth_of(cfg):
+    """(auth, kbd, key path) from the request; the key path is checked and resolved."""
+    auth = 'key' if cfg.get('auth') == 'key' else 'password'
+    kbd = bool(cfg.get('kbdInteractive'))
+    return auth, kbd, (resolve_key_path(cfg.get('keyPath')) if auth == 'key' else '')
+
+
+def key_info(cfg):
+    """Whether the key file needs a passphrase, and its public key fingerprint (no passphrase is sent anywhere)."""
+    path = resolve_key_path(cfg.get('keyPath'))
+    keygen = ssh_tool('ssh-keygen')
+    r = subprocess.run([keygen, '-y', '-P', '', '-f', path], stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    out = r.stdout.decode('utf-8', 'replace').strip()
+    err = r.stderr.decode('utf-8', 'replace').strip()
+    encrypted = r.returncode != 0 and bool(re.search(r'passphrase', err, re.I))
+    fp = ''
+    try:
+        f = subprocess.run([keygen, '-l', '-f', path], stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        fp = f.stdout.decode('utf-8', 'replace').strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return {'type': 'sshKeyChecked', 'encrypted': encrypted, 'fingerprintB64': b64(fp),
+            'publicKeyB64': b64(out if r.returncode == 0 else ''),
+            'errB64': b64('' if r.returncode == 0 or encrypted else (err or 'ssh-keygen failed'))}
+
+
 def free_port():
     s = socket.socket()
     s.bind(('127.0.0.1', 0))
@@ -140,9 +213,12 @@ def prepare_tunnel(cfg, folder):
     if not ssh:
         raise RuntimeError('ssh not found. Install the OpenSSH client.')
     t = ssh_target(cfg)
+    auth, kbd, key_path = auth_of(cfg)
     pw = os.path.join(folder, 'SSH_PW')
+    # The secret ssh asks for: the key's passphrase with a key file, otherwise the password
+    secret = cfg.get('keyPassphrase') if auth == 'key' else cfg.get('password')
     with open(os.open(pw, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as f:
-        f.write(str(cfg.get('password') or ''))
+        f.write(str(secret or ''))
     askpass = os.path.join(folder, 'askpass.sh')
     with open(askpass, 'w') as f:
         f.write("#!/bin/sh\nexec cat '%s'\n" % pw.replace("'", "'\\''"))
@@ -158,8 +234,8 @@ def prepare_tunnel(cfg, folder):
     argv = [ssh, '-F', conf, '-N', '-T', '-D', '127.0.0.1:%d' % port, '-p', str(t['port']), '-l', t['user'],
             '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile="%s"' % KNOWN_HOSTS,
             '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15',
-            '-o', 'ServerAliveCountMax=2', '-o', 'NumberOfPasswordPrompts=1', '-o', 'PubkeyAuthentication=no',
-            '-o', 'GSSAPIAuthentication=no', '-o', 'PreferredAuthentications=keyboard-interactive,password']
+            '-o', 'ServerAliveCountMax=2', '-o', 'NumberOfPasswordPrompts=1',
+            '-o', 'GSSAPIAuthentication=no'] + ssh_auth_opts(auth, kbd, key_path)
     if cfg.get('legacy'):
         # Old servers (OpenSSH < 7.2) only offer SHA-1 'ssh-rsa' host keys; enabled per environment by the user
         argv += ['-o', 'HostKeyAlgorithms=+ssh-rsa', '-o', 'KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1']
@@ -475,7 +551,7 @@ def pong(msg, session=False):
             ssh_ver = (r.stderr + r.stdout).decode('utf-8', 'replace').strip().splitlines()[0]
         except Exception as e:  # noqa: BLE001
             ssh_ver = 'error: %s' % e
-    p = {'type': 'pong', 'hostVersion': HOST_VERSION, 'platform': sys.platform,
+    p = {'type': 'pong', 'hostVersion': HOST_VERSION, 'platform': sys.platform, 'features': FEATURES,
          'curlB64': b64(ver), 'pathB64': b64(curl or ''), 'sshB64': b64(ssh_ver), 'sshPathB64': b64(ssh or '')}
     if session:
         p['session'] = True
@@ -519,6 +595,9 @@ def one_shot(msg, work):
         elif t == 'sshForget':
             send({'type': 'sshForgot', 'removed': forget_host(msg.get('ssh') or {})})
             return
+        elif t == 'sshKeyInfo':
+            send(key_info(msg.get('ssh') or {}))
+            return
         msg = read_msg()
 
 
@@ -527,10 +606,15 @@ ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,40}$')
 
 
 def tunnel_key(cfg):
-    """Same server, user, password and legacy setting -> same tunnel. The password is kept only as a hash."""
+    """Same server, user, login method, key file, keyboard-interactive and legacy setting, password and passphrase
+    -> same tunnel. The secrets are kept only as a hash."""
     t = ssh_target(cfg)
-    pw = hashlib.sha256(str(cfg.get('password') or '').encode('utf-8')).hexdigest()
-    return '%s@%s|%s|%s' % (t['user'], t['key'], bool(cfg.get('legacy')), pw)
+    auth = 'key' if cfg.get('auth') == 'key' else 'password'
+    key_path = str(cfg.get('keyPath') or '').strip() if auth == 'key' else ''
+    secrets = str(cfg.get('password') or '') + '\0' + str(cfg.get('keyPassphrase') or '')
+    h = hashlib.sha256(secrets.encode('utf-8')).hexdigest()
+    return '%s@%s|%s|%s|%s|%s|%s' % (t['user'], t['key'], bool(cfg.get('legacy')), auth, key_path,
+                                     bool(cfg.get('kbdInteractive')), h)
 
 
 def keep_of(value, default):
@@ -923,6 +1007,8 @@ class Session:
                 # The trust is gone, so the tunnels to that server close (busy ones when their request ends)
                 self.close_tunnels(ssh_target(msg.get('ssh') or {})['key'])
                 self.reply(rid, {'type': 'sshForgot', 'removed': n})
+            elif t == 'sshKeyInfo':
+                self.reply(rid, key_info(msg.get('ssh') or {}))
             elif t == 'ping':
                 self.reply(rid, pong(msg, session=True))
             else:

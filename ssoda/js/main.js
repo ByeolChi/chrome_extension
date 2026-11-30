@@ -558,11 +558,13 @@ function vaultBanner(vars, rerender) {
     h('button.btn.btn-sm', { onclick: async () => { if (await app.unlockSecrets()) rerender && rerender(); } }, '잠금 해제'));
 }
 
-// SSH 비밀번호 입력 (취소하면 null)
-function askSshPassword(env, ssh) {
+// SSH 비밀번호 / 키 암호 입력 (취소하면 null). kind: 'password' | 'passphrase'
+function askSshPassword(env, ssh, { kind = 'password' } = {}) {
   return new Promise((resolve) => {
     let result = null;
-    const input = h('input.input', { type: 'password', autocomplete: 'new-password', autofocus: true });
+    const passphrase = kind === 'passphrase';
+    const remember = passphrase || ssh.rememberPassword !== false;
+    const input = h('input.input', { type: 'password', autocomplete: 'new-password', autofocus: true, 'aria-label': passphrase ? '키 암호' : '비밀번호' });
     const submit = () => {
       if (!input.value) return input.focus();
       result = input.value;
@@ -571,14 +573,50 @@ function askSshPassword(env, ssh) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing) submit();
     });
+    const keyName = String(ssh.keyPath || '').split(/[\\/]/).pop();
+    const mins = Math.round(SSH_SECRET_TTL_MS / 60000);
     const m = openModal({
-      title: 'SSH 비밀번호',
-      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}`,
+      title: passphrase ? 'SSH 키 암호' : 'SSH 비밀번호',
+      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}${passphrase ? ` · 키 ${keyName}` : ''}`,
       width: 420,
       body: h('div',
-        h('label.field', h('span.field-label', '비밀번호'), input),
-        h('div.muted', `비밀번호는 저장하지 않습니다. 이 탭의 메모리에만 두고, ${Math.round(SSH_SECRET_TTL_MS / 60000)}분 동안 쓰지 않거나 탭을 닫으면 지웁니다.`)),
+        h('label.field', h('span.field-label', passphrase ? `키 파일 ${keyName} 의 암호` : '비밀번호'), input),
+        h('div.muted', remember
+          ? `${passphrase ? '키 암호' : '비밀번호'}는 저장하지 않습니다. 이 탭의 메모리에만 두고, ${mins}분 동안 쓰지 않거나 탭을 닫으면 지웁니다.`
+          : '이 환경은 비밀번호를 기억하지 않습니다. 이번 요청에만 쓰고, 요청이 끝나면 연결을 닫습니다.')),
       footer: [h('button.btn', { onclick: () => m.close() }, '취소'), h('button.btn.btn-primary', { onclick: submit }, '연결')],
+      onClose: () => resolve(result),
+    });
+  });
+}
+
+// SSH 서버가 보낸 질문(OTP 인증번호 등)에 답하기 (취소하면 null). 질문 글은 서버가 보낸 그대로 글자로만 보인다
+function askSshPrompt(env, ssh, text) {
+  return new Promise((resolve) => {
+    let result = null;
+    const input = h('input.input', { type: 'password', autocomplete: 'one-time-code', autofocus: true, 'aria-label': '답' });
+    const eye = h('button.icon-btn', { title: '입력한 값 보기', type: 'button' }, icon('eye', 15));
+    eye.addEventListener('click', (e) => {
+      e.preventDefault();
+      input.type = input.type === 'password' ? 'text' : 'password';
+    });
+    const submit = () => {
+      result = input.value;
+      m.close();
+    };
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) submit();
+    });
+    const m = openModal({
+      title: 'SSH 서버가 묻습니다',
+      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}`,
+      width: 460,
+      className: 'ask-prompt-modal',
+      body: h('div.ask-prompt',
+        h('pre.ask-prompt-text', text || '(질문 글 없음)'),
+        h('label.field', h('span.field-label', '답'), h('div.ssh-pw', input, eye)),
+        h('div.muted', '답은 저장하지 않고 이번 접속에만 씁니다. 위 글은 서버가 보낸 그대로입니다.')),
+      footer: [h('button.btn', { onclick: () => m.close() }, '취소'), h('button.btn.btn-primary', { onclick: submit }, '보내기')],
       onClose: () => resolve(result),
     });
   });
@@ -838,6 +876,7 @@ function wireUi() {
     },
     copyRequestAsCurl: (req, itemId = null) => copyRequestAsCurl(req, itemId && findInCollections(app.state.collections, itemId) ? itemId : null),
     askSshPassword,
+    askSshPrompt,
     askTrustHostKey,
     askVaultPassword,
     vaultBanner,

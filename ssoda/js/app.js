@@ -4,7 +4,7 @@ import { uid, clone, download, kvRow } from './util.js';
 import { countTests, responseContext, runCaptures, runAsserts } from './checks.js';
 import {
   newRequest, newRequestItem, newCollection, newFolder, newEnvironment, findInCollections, reassignIds,
-  isDescendant, requestSignature, normalizeRequest, normalizeSsh,
+  isDescendant, requestSignature, normalizeRequest, normalizeSsh, sshKeyPathProblem,
 } from './model.js';
 import { buildScope, resolveString } from './variables.js';
 import { vault, looksSecretName, stripLiteralSecrets } from './secrets.js';
@@ -12,7 +12,7 @@ import { prepareRequest } from './prepare.js';
 import { sendRequest, getBrowserCookies, initHttpEngine } from './http.js';
 import {
   runCurl, curlOptsOf, pingHelper, testSsh, forgetSshHost, scanSshHost, trustSshHost, parseExtraArgs, versionAtLeast, SSH_HOST_VERSION,
-  SSH_LEGACY_HOST_VERSION, KNOWN_HOSTS_PATH_HOST_VERSION, CurlRunError, configureHelper,
+  SSH_LEGACY_HOST_VERSION, KNOWN_HOSTS_PATH_HOST_VERSION, SSH_FEATURES_HOST_VERSION, CurlRunError, configureHelper, sshKeyInfo,
 } from './curl-runner.js';
 
 // SSH 비밀번호는 저장하지 않고 이 탭의 메모리에만 둔다. 마지막으로 쓴 뒤 이 시간이 지나면 지운다.
@@ -539,7 +539,10 @@ export const app = {
       if (prepared.unresolved.length && onUnresolved) onUnresolved(prepared.unresolved);
       if (engine === 'curl') {
         command = this.curlCommandFor(tab, prepared, { shell: 'bash', multiline: true, exact: true });
-        const run = () => runCurl(prepared, curlOptsOf(tab.draft), { signal, curlPath: this.settings.curlPath || '', command, ssh, keepMs: this.sshKeepMs() });
+        // 비밀번호를 기억하지 않는 환경(ssh.keepMs 0)은 요청이 끝나면 연결을 닫는다
+        const keepMs = ssh && ssh.keepMs != null ? ssh.keepMs : this.sshKeepMs();
+        const onPrompt = this.promptHandlerFor(env, ssh);
+        const run = () => runCurl(prepared, curlOptsOf(tab.draft), { signal, curlPath: this.settings.curlPath || '', command, ssh, keepMs, onPrompt });
         if (ssh) {
           await this.ensureSshHelper(ssh);
           result = await this.withHostKeyTrust(env, ssh, run);
@@ -561,8 +564,8 @@ export const app = {
         method: prepared ? prepared.method : tab.draft.method,
         ts: Date.now(),
       };
-      // 비밀번호가 틀렸다면 다음 전송 때 다시 묻는다
-      if (err.code === 'SSH_AUTH' && env) this.forgetSshSecret(env.id);
+      // 비밀번호·키 암호가 틀렸다면 다음 전송 때 다시 묻는다
+      if (['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(err.code) && env) this.forgetSshSecret(env.id);
     }
     return result;
   },
@@ -607,21 +610,29 @@ export const app = {
   },
 
   /* ---------------- SSH ---------------- */
-  // 메모리에 있는 비밀번호 (서버 정보가 바뀌었거나 오래 쓰지 않았으면 버림)
+  // 기억한 비밀이 어느 접속 정보의 것인지 (서버·사용자·로그인 방식·키 파일이 바뀌면 쓰지 않음)
+  sshSecretKey(s) {
+    return `${s.user}@${s.host}:${s.port}|${s.auth}|${s.auth === 'key' ? s.keyPath : ''}`;
+  },
+
+  // 메모리에 있는 비밀번호·키 암호 { password?, passphrase? } (서버 정보가 바뀌었거나 오래 쓰지 않았으면 버림)
   sshSecret(env) {
     const hit = this.sshSecrets.get(env.id);
     if (!hit) return null;
     const s = normalizeSsh(env.ssh);
-    if (hit.server !== `${s.user}@${s.host}:${s.port}` || Date.now() - hit.lastUsed > SSH_SECRET_TTL_MS) {
+    if (hit.server !== this.sshSecretKey(s) || Date.now() - hit.lastUsed > SSH_SECRET_TTL_MS) {
       this.sshSecrets.delete(env.id);
       return null;
     }
     return hit;
   },
 
-  rememberSshSecret(env, password) {
+  // password: 문자열(비밀번호) 또는 { password } · { passphrase } — 같은 접속 정보로 기억한 다른 값은 그대로 둔다
+  rememberSshSecret(env, value) {
     const s = normalizeSsh(env.ssh);
-    this.sshSecrets.set(env.id, { password, server: `${s.user}@${s.host}:${s.port}`, lastUsed: Date.now() });
+    const add = typeof value === 'string' ? { password: value } : value || {};
+    const prev = this.sshSecret(env) || {};
+    this.sshSecrets.set(env.id, { ...prev, ...add, server: this.sshSecretKey(s), lastUsed: Date.now() });
   },
 
   forgetSshSecret(envId) {
@@ -633,7 +644,7 @@ export const app = {
     for (const id of [...this.sshSecrets.keys()]) if (!store.state.environments.some((e) => e.id === id)) this.sshSecrets.delete(id);
   },
 
-  // SSH 접속 정보 (비밀번호가 없으면 물어봄). 취소하면 null
+  // SSH 접속 정보 (비밀번호·키 암호가 없으면 물어봄). 취소하거나 고쳐야 할 것이 있으면 null (안내는 알림으로)
   async sshConfigFor(env) {
     const s = normalizeSsh(env.ssh);
     if (!s.host || !s.user) {
@@ -641,15 +652,63 @@ export const app = {
       this.openEnvironment(env.id);
       return null;
     }
-    let hit = this.sshSecret(env);
-    if (!hit) {
+    const base = { host: s.host, port: s.port, user: s.user, legacy: s.legacy, auth: s.auth, keyPath: s.keyPath, kbdInteractive: s.kbdInteractive, label: env.name };
+    if (s.auth === 'key') {
+      const problem = sshKeyPathProblem(s.keyPath);
+      if (problem) {
+        this.ui.toast(`"${env.name}" 환경의 키 파일: ${problem}`, 'error', 4500);
+        this.openEnvironment(env.id);
+        return null;
+      }
+      let hit = this.sshSecret(env);
+      if (!hit || hit.passphrase == null) {
+        // 암호가 걸린 키인지 도우미에 묻고, 걸렸을 때만 키 암호를 묻는다
+        const info = await this.sshKeyInfoFor(env);
+        if (!info.ok) {
+          this.ui.toast(`${info.message}${info.hint ? ' ' + info.hint : ''}`, 'error', 6000);
+          if (['NO_HOST', 'HOST_FORBIDDEN', 'HOST_EXITED', 'HOST_ERROR', 'NO_NATIVE', 'HOST_OUTDATED', 'TIMEOUT'].includes(info.code)) this.ui.openCurlHelper();
+          else this.openEnvironment(env.id);
+          return null;
+        }
+        let passphrase = '';
+        if (info.encrypted) {
+          passphrase = await this.ui.askSshPassword(env, s, { kind: 'passphrase' });
+          if (passphrase == null) return null;
+        }
+        this.rememberSshSecret(env, { passphrase });
+        hit = this.sshSecrets.get(env.id);
+      }
+      hit.lastUsed = Date.now();
+      return { ...base, password: '', keyPassphrase: hit.passphrase };
+    }
+    // 비밀번호 기억하지 않기: 요청마다 묻고, 그 요청이 끝나면 연결을 닫는다 (비밀번호 뒤에 OTP 를 붙여 넣는 서버)
+    if (!s.rememberPassword) {
       const password = await this.ui.askSshPassword(env, s);
       if (password == null) return null;
-      this.rememberSshSecret(env, password);
+      return { ...base, password, keepMs: 0 };
+    }
+    let hit = this.sshSecret(env);
+    if (!hit || hit.password == null) {
+      const password = await this.ui.askSshPassword(env, s);
+      if (password == null) return null;
+      this.rememberSshSecret(env, { password });
       hit = this.sshSecrets.get(env.id);
     }
     hit.lastUsed = Date.now();
-    return { host: s.host, port: s.port, user: s.user, password: hit.password, legacy: s.legacy, label: env.name };
+    return { ...base, password: hit.password };
+  },
+
+  // 키 파일 확인 (환경 화면의 [키 확인], 보내기 전 암호 여부): 도우미가 키 파일 로그인을 지원하는지부터
+  async sshKeyInfoFor(env) {
+    const s = normalizeSsh(env.ssh);
+    const problem = sshKeyPathProblem(s.keyPath);
+    if (problem) return { ok: false, code: 'SSH_KEY_FILE', message: problem, hint: '' };
+    try {
+      await this.ensureSshHelper({ auth: 'key' });
+    } catch (e) {
+      return { ok: false, code: e.code || 'HOST_ERROR', message: e.message, hint: e.hint || '' };
+    }
+    return sshKeyInfo(s.keyPath);
   },
 
   // 처음 접속하는 서버면 지문을 보여 주고, 사용자가 확인하면 저장한 뒤 다시 시도
@@ -683,14 +742,22 @@ export const app = {
     };
   },
 
-  // 여러 환경에 한꺼번에 보낼 때(환경 비교) 지문 확인 창이 겹치지 않게 하나씩 묻는다
-  async confirmHostKey(env, ssh) {
-    const prev = this.hostKeyTurn || Promise.resolve();
+  // 여러 환경에 한꺼번에 보낼 때(환경 비교) 지문 확인 창과 서버 질문 창이 겹치지 않게 하나씩 띄운다
+  async uiTurn(fn) {
+    const prev = this.uiTurnP || Promise.resolve();
     let done;
     const turn = new Promise((r) => (done = r));
-    this.hostKeyTurn = prev.then(() => turn);
+    this.uiTurnP = prev.then(() => turn);
     await prev;
     try {
+      return await fn();
+    } finally {
+      done();
+    }
+  },
+
+  confirmHostKey(env, ssh) {
+    return this.uiTurn(async () => {
       const scan = await scanSshHost(ssh);
       if (!scan.keys) {
         throw new CurlRunError('서버의 호스트 키를 가져오지 못했습니다.', {
@@ -701,19 +768,27 @@ export const app = {
       if (!(await this.ui.askTrustHostKey(env, ssh, scan))) return false;
       await trustSshHost(ssh, scan.keys);
       return true;
-    } finally {
-      done();
-    }
+    });
+  },
+
+  // 서버 질문(OTP 등)에 답할 함수: '서버 질문 받기'를 켠 환경에서만. 창은 하나씩 (취소하면 null)
+  promptHandlerFor(env, ssh) {
+    if (!ssh || !ssh.kbdInteractive) return null;
+    return ({ text }) => this.uiTurn(() => this.ui.askSshPrompt(env, ssh, text));
   },
 
   // SSH 터널을 지원하는 도우미인지 확인 (구버전 도우미는 터널 없이 바로 요청을 보내 버리므로 실행 전에 막는다)
+  // 키 파일 로그인은 도우미가 features 에 'key' 를 알려야 쓴다 (옛 도우미는 키 경로를 모르고 비밀번호로 접속해 버림)
   async ensureSshHelper(ssh) {
-    const need = ssh && ssh.legacy ? SSH_LEGACY_HOST_VERSION : SSH_HOST_VERSION;
+    const key = !!(ssh && ssh.auth === 'key');
+    const need = key ? SSH_FEATURES_HOST_VERSION : ssh && ssh.legacy ? SSH_LEGACY_HOST_VERSION : SSH_HOST_VERSION;
+    const enough = (st) => st.ok && versionAtLeast(st.hostVersion, need) && (!key || (st.features || []).includes('key'));
     let st = await this.ui.helperStatus();
-    if (!st.ok || !versionAtLeast(st.hostVersion, need)) st = await this.ui.helperStatus({ force: true });
+    if (!enough(st)) st = await this.ui.helperStatus({ force: true });
     if (!st.ok) throw new CurlRunError(st.message || 'cURL 실행 도우미에 연결할 수 없습니다.', { code: st.code || 'NO_HOST', hint: st.hint || 'SSH 터널은 cURL 실행 도우미가 있어야 사용할 수 있습니다.' });
-    if (!versionAtLeast(st.hostVersion, need)) {
-      throw new CurlRunError(`설치된 cURL 실행 도우미(v${st.hostVersion || '?'})가 ${ssh && ssh.legacy ? '구형 서버 호환을' : 'SSH 터널을'} 지원하지 않습니다.`, {
+    if (!enough(st)) {
+      const what = key ? '키 파일 로그인을' : ssh && ssh.legacy ? '구형 서버 호환을' : 'SSH 터널을';
+      throw new CurlRunError(`설치된 cURL 실행 도우미(v${st.hostVersion || '?'})가 ${what} 지원하지 않습니다.`, {
         code: 'HOST_OUTDATED',
         hint: `도우미 v${need} 이상이 필요합니다. 아래 [도우미 설치 / 확인] 버튼으로 설치 파일을 다시 받아 실행해 주세요.`,
       });
@@ -736,13 +811,15 @@ export const app = {
     const ssh = await this.sshConfigFor(env);
     if (!ssh) return null;
     await this.ensureSshHelper(ssh);
-    let r = await testSsh(ssh, { keepMs: this.sshKeepMs() });
+    const keepMs = ssh.keepMs != null ? ssh.keepMs : this.sshKeepMs();
+    const onPrompt = this.promptHandlerFor(env, ssh);
+    let r = await testSsh(ssh, { keepMs, onPrompt });
     if (!r.ok && r.code === 'SSH_HOSTKEY_UNKNOWN') {
       if (!(await this.confirmHostKey(env, ssh))) return { ok: false, code: 'SSH_HOSTKEY_UNKNOWN', message: '서버 지문을 확인하지 않아 접속하지 않았습니다.', hint: '' };
-      r = await testSsh(ssh, { keepMs: this.sshKeepMs() });
+      r = await testSsh(ssh, { keepMs, onPrompt });
       if (!r.ok && r.code === 'SSH_HOSTKEY_UNKNOWN') r = { ...r, ...(await this.staleHostKeyInfo()) };
     }
-    if (!r.ok && r.code === 'SSH_AUTH') this.forgetSshSecret(env.id);
+    if (!r.ok && ['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(r.code)) this.forgetSshSecret(env.id);
     return r;
   },
 

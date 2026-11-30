@@ -16,7 +16,10 @@ export const SSH_LEGACY_HOST_VERSION = '1.3.1';
 export const KNOWN_HOSTS_PATH_HOST_VERSION = '1.3.2';
 // 1.3.2: 위의 경로 문제 수정, curl 인자 이중 검사(--proto 고정 등)
 // 2.0.0: Ssoda 탭이 열려 있는 동안 켜 두고 여러 요청을 처리(요청 번호·취소), SSH 연결을 다시 씀
-export const LATEST_HOST_VERSION = '2.0.0';
+// 2.1.0: 키보드 인증은 켠 환경에서만(서버가 보낸 글이 Windows cmd.exe 를 지나지 않게), 키 파일 로그인, 서버 질문(OTP) 중계(Windows)
+//        새 기능은 버전 대신 pong.features 로 켠다: 'kbdOptIn' · 'key' · 'prompt'
+export const LATEST_HOST_VERSION = '2.1.0';
+export const SSH_FEATURES_HOST_VERSION = '2.1.0';
 // 켜 둔 채 요청 번호로 여러 요청을 주고받는 도우미 버전
 export const SESSION_HOST_VERSION = '2.0.0';
 
@@ -294,10 +297,16 @@ function hostError(msg) {
   return new CurlRunError('cURL 실행 도우미와 통신할 수 없습니다: ' + m, { code: 'HOST_ERROR', hint: '도우미 설치 파일을 다시 실행해 보세요.' });
 }
 
-// ssh 오류 출력 → 한국어 안내
-export function describeSshError(log) {
+// ssh 오류 출력(또는 도우미가 키 파일을 거부한 글) → 한국어 안내
+// auth: 그 요청의 로그인 방식('password' | 'key'), kbdInteractive: 서버 질문(키보드 인증)을 켠 환경인지
+export function describeSshError(log, { auth = 'password', kbdInteractive = false } = {}) {
   const m = String(log || '');
   const last = m.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^@+$/.test(l)).pop() || 'SSH 연결에 실패했습니다.';
+  if (/ssoda: prompt cancelled/i.test(m)) {
+    return { code: 'SSH_PROMPT_CANCELLED', message: '서버 질문에 답하지 않아 접속을 멈췄습니다.', hint: '' };
+  }
+  const keyFile = keyFileProblem(m);
+  if (keyFile) return keyFile;
   if (/host key is known for .* you have requested strict checking/i.test(m) && !/IDENTIFICATION HAS CHANGED/i.test(m)) {
     return { code: 'SSH_HOSTKEY_UNKNOWN', message: '처음 접속하는 SSH 서버입니다. 서버 지문을 확인해야 접속할 수 있습니다.',
       hint: '환경의 SSH 설정에서 [연결 테스트] 를 누르면 서버 지문을 확인하고 저장할 수 있습니다.' };
@@ -312,8 +321,26 @@ export function describeSshError(log) {
       hint: '환경의 SSH 설정에서 [구형 서버 호환] 을 켜면 접속할 수 있습니다. 이 방식(SHA-1)은 보안이 약하므로, 가능하면 서버 관리자에게 SSH 서버 업데이트를 요청하세요.' };
   }
   if (/Permission denied|Authentication failed|Too many authentication failures/i.test(m)) {
-    return { code: 'SSH_AUTH', message: 'SSH 로그인에 실패했습니다 (사용자 이름 또는 비밀번호 오류).',
-      hint: '환경의 SSH 설정에서 사용자 이름과 비밀번호를 확인하세요. OTP 등 추가 인증이 필요한 서버는 지원하지 않습니다.' };
+    // "Permission denied (publickey,password)." 의 괄호 = 서버가 받는 로그인 방식
+    const listed = (m.match(/Permission denied \(([^)]*)\)/i) || [])[1];
+    const methods = listed ? listed.split(',').map((s) => s.trim()) : [];
+    const mine = auth === 'key' ? 'publickey' : 'password';
+    if (methods.length && !kbdInteractive && methods.includes('keyboard-interactive') && !methods.includes(mine)) {
+      return { code: 'SSH_KBDINT_REQUIRED', message: '이 서버는 서버 질문(키보드 인증)으로만 로그인을 받습니다.',
+        hint: '환경의 SSH 설정에서 [서버 질문 받기] 를 켜고 다시 시도하세요. 서버가 보낸 질문 글을 그대로 받으므로 회사가 관리하는 서버에서만 켜세요.' };
+    }
+    if (methods.length && auth !== 'key' && methods.includes('publickey') && !methods.includes('password') && !methods.includes('keyboard-interactive')) {
+      return { code: 'SSH_KEY_REQUIRED', message: '이 서버는 키 파일 로그인만 받습니다.',
+        hint: '환경의 SSH 설정에서 로그인 방식을 [키 파일] 로 바꾸고, 서버에 등록한 키 파일의 경로를 넣으세요.' };
+    }
+    if (methods.length && auth === 'key' && methods.includes('publickey')) {
+      return { code: 'SSH_KEY_REJECTED', message: 'SSH 서버가 이 키를 받지 않았습니다.',
+        hint: '서버의 ~/.ssh/authorized_keys 에 이 키의 공개 키가 등록되어 있는지, 사용자 이름이 맞는지 확인하세요. 환경 화면의 [키 확인] 으로 공개 키 지문을 볼 수 있습니다.' };
+    }
+    return { code: 'SSH_AUTH', message: auth === 'key' ? 'SSH 로그인에 실패했습니다.' : 'SSH 로그인에 실패했습니다 (사용자 이름 또는 비밀번호 오류).',
+      hint: kbdInteractive
+        ? '환경의 SSH 설정에서 사용자 이름과 비밀번호, 서버 질문(OTP)에 넣은 값을 확인하세요.'
+        : '환경의 SSH 설정에서 사용자 이름과 비밀번호를 확인하세요. 서버가 OTP 같은 추가 질문을 한다면 [서버 질문 받기] 를 켜세요.' };
   }
   if (/Could not resolve hostname|Name or service not known|No such host/i.test(m)) {
     return { code: 'SSH_DNS', message: 'SSH 서버 주소를 찾을 수 없습니다.', hint: '서버 주소(IP 또는 호스트 이름)를 확인하세요.' };
@@ -328,6 +355,70 @@ export function describeSshError(log) {
     return { code: 'SSH_MISSING', message: 'ssh 프로그램을 찾을 수 없습니다.', hint: 'Windows: 설정 → 시스템 → 선택적 기능 → "OpenSSH 클라이언트" 를 추가하세요.' };
   }
   return { code: 'SSH_ERROR', message: 'SSH 연결 실패: ' + last, hint: '' };
+}
+
+// 키 파일 문제 (ssh 의 출력, 또는 도우미가 경로를 거부한 글)
+function keyFileProblem(m) {
+  const hint = '환경의 SSH 설정에서 키 파일 경로를 확인하세요. Xshell 의 키는 사용자 키 관리자에서 OpenSSH 형식 파일로 내보내 쓰세요.';
+  if (/UNPROTECTED PRIVATE KEY FILE|bad permissions|are too open/i.test(m)) {
+    return { code: 'SSH_KEY_PERMS', message: '키 파일을 다른 사용자도 읽을 수 있어 ssh 가 쓰지 않았습니다.',
+      hint: 'Windows 는 키 파일의 속성 → 보안에서 본인(과 SYSTEM·Administrators)만 읽을 수 있게 하고, macOS·Linux 는 chmod 600 <키 파일> 로 맞추세요.' };
+  }
+  if (/incorrect passphrase|bad passphrase/i.test(m)) {
+    return { code: 'SSH_KEY_PASSPHRASE', message: '키 파일의 암호가 맞지 않습니다.', hint: '다시 보내면 키 암호를 다시 묻습니다.' };
+  }
+  if (/network paths are not allowed for the key file/i.test(m)) {
+    return { code: 'SSH_KEY_FILE', message: '네트워크 경로(\\\\서버\\…)의 키 파일은 쓸 수 없습니다.', hint };
+  }
+  if (/key file not found|key file path|Identity file .* not accessible/i.test(m)) {
+    return { code: 'SSH_KEY_FILE', message: '키 파일을 찾을 수 없습니다.', hint };
+  }
+  if (/too large to be an SSH private key|Load key .*: (invalid format|error in libcrypto)/i.test(m)) {
+    return { code: 'SSH_KEY_FILE', message: '키 파일을 읽을 수 없습니다 (OpenSSH 형식 개인 키가 필요합니다).', hint };
+  }
+  return null;
+}
+
+/**
+ * 서버가 보낸 질문 글(키보드 인증)을 창에 보일 글자로: 터미널 제어 코드와 제어 문자를 빼고 300자까지.
+ * 화면에는 글자(textContent)로만 넣는다 — 서버가 보낸 글이므로 HTML 로 해석하지 않는다.
+ */
+export function cleanPromptText(s) {
+  return String(s ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b[@-_]/g, '')
+    .replace(/\t/g, ' ')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, 300);
+}
+
+// 글 → UTF-8 base64 (서버 질문의 답)
+function textToB64(s) {
+  let bin = '';
+  for (const b of new TextEncoder().encode(String(s))) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+// 서버 질문(sshPrompt)에 답한다: onPrompt({ text, n }) 가 글을 돌려주면 그 답, null 이면 취소. stillOpen() 이 false 면(요청이 끝남) 보내지 않음
+async function answerPrompt(m, id, onPrompt, stillOpen) {
+  let answer = null;
+  try {
+    answer = onPrompt ? await onPrompt({ text: cleanPromptText(b64ToText(m.promptB64)), n: m.n }) : null;
+  } catch (e) {
+    answer = null;
+  }
+  if (!stillOpen()) return null;
+  post(answer == null ? { type: 'sshAnswer', id, n: m.n, cancel: true } : { type: 'sshAnswer', id, n: m.n, answerB64: textToB64(answer) });
+  return answer;
+}
+
+// 도우미가 보낸 오류 글 → CurlRunError (키 파일 거부는 한국어 안내로)
+function hostErrorFrom(text) {
+  const info = keyFileProblem(text);
+  if (info) return new CurlRunError(info.message, { code: info.code, hint: info.hint });
+  return new CurlRunError('도우미 오류: ' + text, { code: 'HOST_ERROR' });
 }
 
 // 터널은 열렸지만 curl 이 실패한 경우, ssh 로그로 원인 추정
@@ -425,6 +516,8 @@ function pongInfo(m) {
   return {
     ok: true, hostVersion: m.hostVersion, platform: m.platform, curl: b64ToText(m.curlB64), path: b64ToText(m.pathB64),
     ssh: b64ToText(m.sshB64), sshPath: b64ToText(m.sshPathB64),
+    // 도우미가 할 수 있는 것 (2.1.0 부터): 'kbdOptIn' · 'key' · 'prompt'. 옛 도우미는 없음
+    features: Array.isArray(m.features) ? m.features.map(String) : [],
   };
 }
 
@@ -566,7 +659,7 @@ export function pingHelper({ curlPath = '', timeoutMs = 15000 } = {}) {
  * ssh: { host, port, user, password, label } 이 있으면 도우미가 SSH 터널(SOCKS5)을 열고 그 위로 curl 을 실행
  * keepMs: 이 요청이 쓴 SSH 연결을 끝난 뒤 열어 둘 시간 (켜 둔 도우미일 때. 0 이면 바로 닫음, 없으면 configureHelper 값)
  */
-export async function runCurl(prepared, curlOpts, { signal, curlPath = '', command = '', ssh = null, keepMs = null } = {}) {
+export async function runCurl(prepared, curlOpts, { signal, curlPath = '', command = '', ssh = null, keepMs = null, onPrompt = null } = {}) {
   const exec = buildCurlExec(prepared, curlOpts, { ssh: !!ssh });
   const t0 = performance.now();
   const aborted = () => new CurlRunError('요청이 취소되었습니다.', { code: 'ABORTED', elapsed: performance.now() - t0 });
@@ -589,6 +682,8 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
     let meta = null;
     const chunks = [];
     let done = false;
+    let sid = null; // 켜 둔 도우미에서 이 요청의 번호
+    let prompts = 0; // 답한 서버 질문 수 (Terminal 탭)
     let close = () => {};
     let cancel = () => {};
     const finish = () => {
@@ -611,9 +706,12 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
       if (done || !m) return;
       if (m.type === 'result') meta = m;
       else if (m.type === 'body') chunks.push(m.data);
-      else if (m.type === 'sshError') {
+      else if (m.type === 'sshPrompt' && sid != null) {
+        // 서버 질문(OTP 등): 창으로 묻고 답을 돌려준다. 요청이 그 사이 끝났으면 보내지 않음
+        answerPrompt(m, sid, onPrompt, () => !done).then((a) => { if (a != null) prompts += 1; });
+      } else if (m.type === 'sshError') {
         const log = b64ToText(m.messageB64);
-        const info = describeSshError(log);
+        const info = describeSshError(log, { auth: (run.ssh || {}).auth, kbdInteractive: !!(run.ssh || {}).kbdInteractive });
         fail(new CurlRunError(info.message, {
           code: info.code,
           hint: info.hint,
@@ -622,11 +720,13 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
           terminal: { command, stderr: '', exitCode: null, ssh: { ...sshLabel(ssh), log, failed: true, path: b64ToText(m.pathB64) } },
         }));
       } else if (m.type === 'error') {
-        fail(new CurlRunError('도우미 오류: ' + b64ToText(m.messageB64), { code: 'HOST_ERROR' }));
+        fail(hostErrorFrom(b64ToText(m.messageB64)));
       } else if (m.type === 'end') {
         finish();
         try {
-          resolve(assemble(meta, chunks, prepared, curlOpts, exec, command, performance.now() - t0, ssh));
+          const res = assemble(meta, chunks, prepared, curlOpts, exec, command, performance.now() - t0, ssh);
+          if (prompts && res.terminal && res.terminal.ssh) res.terminal.ssh.prompts = prompts;
+          resolve(res);
         } catch (e) {
           reject(e);
         }
@@ -634,10 +734,9 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
     };
     if (signal) signal.addEventListener('abort', onAbort);
     if (session) {
-      let id = null;
-      close = () => sessionDone(id);
-      cancel = () => post({ type: 'cancel', id });
-      id = sessionSend((rid) => [...fileMsgs(rid), { ...run, id: rid, keepMs: keepMs ?? sess.keepMs }], { onMessage, fail });
+      close = () => sessionDone(sid);
+      cancel = () => post({ type: 'cancel', id: sid });
+      sid = sessionSend((rid) => [...fileMsgs(rid), { ...run, id: rid, keepMs: keepMs ?? sess.keepMs }], { onMessage, fail });
       return;
     }
     // 옛 도우미(1.x): 요청마다 새로 띄운다. 연결을 끊으면 도우미가 curl 을 멈춘다
@@ -663,9 +762,16 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
 }
 
 function sshPayload(ssh) {
+  const key = ssh.auth === 'key';
   return {
-    host: String(ssh.host || '').trim(), port: parseInt(ssh.port, 10) || 22, user: String(ssh.user || '').trim(), password: String(ssh.password ?? ''),
+    host: String(ssh.host || '').trim(), port: parseInt(ssh.port, 10) || 22, user: String(ssh.user || '').trim(),
+    // 키 파일 로그인이면 비밀번호는 보내지 않는다 (키 암호만)
+    password: key ? '' : String(ssh.password ?? ''),
     legacy: !!ssh.legacy,
+    auth: key ? 'key' : 'password',
+    keyPath: key ? String(ssh.keyPath || '').trim() : '',
+    keyPassphrase: key ? String(ssh.keyPassphrase ?? '') : '',
+    kbdInteractive: !!ssh.kbdInteractive,
   };
 }
 
@@ -702,7 +808,7 @@ function hostRequest(msg, expect, timeoutMs) {
     port.onMessage.addListener((m) => {
       if (!m) return;
       if (expect.includes(m.type)) finish(resolve, m);
-      else if (m.type === 'error') finish(reject, new CurlRunError('도우미 오류: ' + b64ToText(m.messageB64), { code: 'HOST_ERROR' }));
+      else if (m.type === 'error') finish(reject, hostErrorFrom(b64ToText(m.messageB64)));
     });
     port.onDisconnect.addListener(() =>
       finish(reject, hostError(chrome.runtime.lastError ? chrome.runtime.lastError.message : 'Native host has exited.')));
@@ -711,7 +817,8 @@ function hostRequest(msg, expect, timeoutMs) {
 }
 
 // 도우미에 요청 하나를 보내고 답 하나를 받는다: 켜 둔 도우미가 있으면 그쪽으로, 옛 도우미면 새로 띄워서
-async function hostCall(msg, expect, timeoutMs) {
+// onPrompt: 서버 질문(sshPrompt)에 답할 함수 (연결 테스트). 묻는 동안은 시간 제한을 멈추고, 답한 뒤 2분을 더 준다
+async function hostCall(msg, expect, timeoutMs, { onPrompt = null } = {}) {
   if (!(await openSession())) return hostRequest(msg, expect, timeoutMs);
   return new Promise((resolve, reject) => {
     let id = null;
@@ -720,14 +827,27 @@ async function hostCall(msg, expect, timeoutMs) {
       clearTimeout(timer);
       sessionDone(id);
     };
+    const onTimeout = () => {
+      if (!sess.handlers.has(id)) return;
+      done();
+      post({ type: 'cancel', id });
+      reject(new CurlRunError('도우미가 응답하지 않습니다.', { code: 'TIMEOUT' }));
+    };
     id = sessionSend((rid) => [{ ...msg, id: rid }], {
       onMessage: (m) => {
         if (expect.includes(m.type)) {
           done();
           resolve(m);
+        } else if (m.type === 'sshPrompt') {
+          clearTimeout(timer);
+          answerPrompt(m, id, onPrompt, () => sess.handlers.has(id)).then(() => {
+            if (!sess.handlers.has(id)) return;
+            clearTimeout(timer);
+            timer = setTimeout(onTimeout, timeoutMs + 120000);
+          });
         } else if (m.type === 'error') {
           done();
-          reject(new CurlRunError('도우미 오류: ' + b64ToText(m.messageB64), { code: 'HOST_ERROR' }));
+          reject(hostErrorFrom(b64ToText(m.messageB64)));
         }
       },
       fail: (err) => {
@@ -735,21 +855,34 @@ async function hostCall(msg, expect, timeoutMs) {
         reject(err);
       },
     });
-    timer = setTimeout(() => {
-      if (!sess.handlers.has(id)) return;
-      done();
-      post({ type: 'cancel', id });
-      reject(new CurlRunError('도우미가 응답하지 않습니다.', { code: 'TIMEOUT' }));
-    }, timeoutMs);
+    timer = setTimeout(onTimeout, timeoutMs);
   });
 }
 
 // SSH 접속만 시험. 옛 도우미는 터널을 열었다가 바로 닫고, 켜 둔 도우미는 새로 접속한 연결을 keepMs 동안 열어 두어 다음 요청에 쓴다
-export async function testSsh(ssh, { keepMs = null } = {}) {
-  const m = await hostCall({ type: 'sshTest', ssh: sshPayload(ssh), keepMs: keepMs ?? sess.keepMs }, ['sshOk', 'sshError'], 40000);
+export async function testSsh(ssh, { keepMs = null, onPrompt = null } = {}) {
+  const payload = sshPayload(ssh);
+  const m = await hostCall({ type: 'sshTest', ssh: payload, keepMs: keepMs ?? sess.keepMs }, ['sshOk', 'sshError'], 40000, { onPrompt });
   const log = b64ToText(m.logB64 || m.messageB64);
-  if (m.type === 'sshError') return { ok: false, ...describeSshError(log), log };
+  if (m.type === 'sshError') return { ok: false, ...describeSshError(log, { auth: payload.auth, kbdInteractive: payload.kbdInteractive }), log };
   return { ok: true, connectMs: m.connectMs, fingerprint: b64ToText(m.fingerprintB64), firstTime: /Permanently added/i.test(log), log, path: b64ToText(m.pathB64) };
+}
+
+/**
+ * 키 파일 확인 (도우미 2.1.0, features 'key'): 암호가 걸렸는지와 공개 키 지문. 키 암호는 보내지 않는다.
+ * → { ok, encrypted, fingerprint, publicKey, error } · 실패하면 { ok: false, code, message, hint, error }
+ */
+export async function sshKeyInfo(keyPath) {
+  try {
+    const m = await hostCall({ type: 'sshKeyInfo', ssh: { auth: 'key', keyPath: String(keyPath || '').trim() } }, ['sshKeyChecked'], 20000);
+    const error = b64ToText(m.errB64).trim();
+    const out = { ok: !error, encrypted: !!m.encrypted, fingerprint: b64ToText(m.fingerprintB64).trim(), publicKey: b64ToText(m.publicKeyB64).trim(), error };
+    if (!error) return out;
+    const info = describeSshError(error, { auth: 'key' });
+    return { ...out, code: info.code, message: info.code === 'SSH_ERROR' ? '키 파일을 확인하지 못했습니다: ' + error : info.message, hint: info.hint };
+  } catch (e) {
+    return { ok: false, encrypted: false, fingerprint: '', publicKey: '', error: e.message, code: e.code || 'ERROR', message: e.message, hint: e.hint || '' };
+  }
 }
 
 // 서버 호스트 키 가져오기 (아직 신뢰하지 않음) → { keys, fingerprints:[...] }
