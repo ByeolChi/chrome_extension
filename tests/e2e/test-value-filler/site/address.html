@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>견본 3 — 주소·배송</title>
+<style>
+  body { font: 14px sans-serif; margin: 16px; }
+  th { text-align: left; padding: 4px 12px 4px 0; font-weight: normal; }
+  /* 흔한 꾸밈: 진짜 select 를 투명하게 꾸민 상자 위에 겹침 */
+  .pick { position: relative; }
+  .pick .fake { display: inline-block; width: 160px; padding: 2px 6px; border: 1px solid #999; }
+  .pick select { position: absolute; left: 0; top: 0; width: 174px; height: 100%; opacity: 0; }
+</style>
+</head>
+<body>
+<!-- 견본 화면 3 (설계서 16.1): 순수 HTML, 표 배치. 함정: 표의 <th>가 라벨 역할, 읽기 전용 주소 칸, 검색 칸 -->
+<div role="search"><input name="q" placeholder="상품 검색"> <button type="button">검색</button></div>
+<h1>배송지 입력</h1>
+<form id="form" novalidate>
+  <table>
+    <tr><th>주문자</th><td><input name="ord_nm"></td><th>주문자 연락처</th><td><input name="ord_tel"></td></tr>
+    <tr><th>수령인</th><td><input name="rcv_nm"></td></tr>
+    <tr><th>연락처</th><td><input name="rcv_tel" placeholder="010-0000-0000"></td></tr>
+    <tr><th>우편번호</th><td><input name="zipcode" readonly size="6"> <button type="button">우편번호 찾기</button></td></tr>
+    <tr><th>주소</th><td><input name="addr1" readonly size="40"></td></tr>
+    <tr><th>상세주소</th><td><input name="addr2" size="40"></td></tr>
+    <tr><th>배송 요청사항</th><td><textarea name="memo" maxlength="50" rows="2" cols="40"></textarea></td></tr>
+    <tr><th>배송 방법</th><td class="pick"><span class="fake">선택해 주세요</span><select name="ship"><option value="">선택해 주세요</option><option value="parcel">택배</option><option value="pickup">방문 수령</option></select></td></tr>
+    <tr><th>수량</th><td><input type="number" name="qty" min="1" max="10"></td></tr>
+  </table>
+  <input type="search" name="keyword" placeholder="최근 배송지 찾기">
+</form>
+</body>
+</html>

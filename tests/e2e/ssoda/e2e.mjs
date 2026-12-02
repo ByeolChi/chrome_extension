@@ -875,6 +875,53 @@ await check('가져오기: 주소에서 OpenAPI(YAML)를 받아 컬렉션으로,
   return `OpenAPI → ${r.url} → 서버가 받은 주소 ${hit.path}`;
 });
 
+await check('가져오기: .http 파일 붙여넣기 → 컬렉션(파일 변수·요청 이름), 보내면 그 주소로 / 코드 보기의 .http 형식', async () => {
+  seen.length = 0;
+  const r = await ev(page, async (base) => {
+    const app = window.csApp;
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    const text = ['@base = ' + base, '', '### 에코 보내기', 'POST {{base}}/echo', 'Content-Type: application/json', 'X-From: http-file', '', '{"from":"http"}', ''].join('\n');
+    const before = app.store.state.collections.length;
+    document.querySelector('.topbar button[title^="가져오기"]').click();
+    await sleep(300);
+    document.querySelector('.modal textarea.import-ta').value = text;
+    [...document.querySelectorAll('.modal button')].find((b) => b.textContent.trim() === '가져오기').click();
+    await sleep(300);
+    const status = (document.querySelector('.modal .import-status') || {}).innerText || '';
+    document.querySelectorAll('.modal-x').forEach((x) => x.click());
+    const col = app.store.state.collections.length > before ? app.store.state.collections[app.store.state.collections.length - 1] : null;
+    if (!col) return { status, col: null };
+    const item = col.items[0];
+    app.openItem(item.id);
+    await sleep(300);
+    const tab = app.activeTab();
+    const res = await app.send(tab, { engine: 'browser' });
+    app.ui.toggleCodePanel(true);
+    await sleep(200);
+    const sel = document.querySelector('.cp-tools select');
+    sel.value = 'http';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    let code = '';
+    for (let i = 0; i < 30 && !/###/.test(code); i++) {
+      await sleep(100);
+      const tools = document.querySelector('.cp-tools');
+      code = tools ? tools.parentElement.innerText : '';
+    }
+    const option = [...sel.options].find((o) => o.value === 'http');
+    app.state.workspace.codeLang = 'curl';
+    app.ui.toggleCodePanel(false);
+    return {
+      status, name: item.name, vars: col.variables.map((v) => `${v.key}=${v.value}`), url: item.request.url,
+      sent: res.ok ? new TextDecoder().decode(res.body) : res.error.message, code, label: option ? option.textContent : '',
+    };
+  }, BASE);
+  const hit = seen.find((x) => x.path === '/echo');
+  assert(r.col !== null && r.name === '에코 보내기' && r.vars.join() === `base=${BASE}` && r.url === '{{base}}/echo', JSON.stringify(r).slice(0, 300));
+  assert(hit && /"from":"http"/.test(r.sent), JSON.stringify({ hit: !!hit, sent: String(r.sent).slice(0, 200) }));
+  assert(/\.http/.test(r.label) && r.code.includes(`POST ${BASE}/echo`) && r.code.includes('X-From: http-file') && r.code.includes('{"from":"http"}'), JSON.stringify({ label: r.label, code: r.code.slice(0, 300) }));
+  return `${r.name} → ${hit.path}, 코드 보기 ${r.label}`;
+});
+
 await check('기본 타임아웃 60초: 예전 설정의 0(무제한)은 다시 열 때 한 번 60초로 바꾸고 알림', async () => {
   const fresh = await ev(page, () => ({ timeout: window.csApp.settings.timeout, rev: window.csApp.settings.settingsRev }));
   // 예전 판 설정(판 번호 없음, 0)을 넣고 이 탭이 덮어쓰지 않게 멈춘 뒤 다시 연다
@@ -1860,6 +1907,193 @@ await check('SSH 확장: 백업 복원 확인창의 SSH 환경 줄에 키 파일
     return t;
   }, JSON.stringify(backup));
   assert(/app@10\.0\.0\.9:22 · 키 파일 C:\\k\\id · 서버 질문 켬/.test(out), out.slice(0, 300));
+});
+
+/* ---------------- SSH 확장 ④ 중계 서버(점프 호스트) — 실제 도우미 없이 ---------------- */
+// 중계 서버 시험용 가짜 도우미: 연결 테스트는 중계 서버 지문 모름 → 대상 서버 지문 모름 → 성공 순서로 답한다
+async function fakeJumpHelper(pg, { features = ['kbdOptIn', 'key', 'prompt', 'jump'] } = {}) {
+  await ev(pg, async (feats) => {
+    const runner = await import(chrome.runtime.getURL('js/curl-runner.js'));
+    runner.closeHelperSession();
+    window.__fakeSent = [];
+    window.__fakeTests = 0;
+    const b64 = (s) => btoa(unescape(encodeURIComponent(s)));
+    chrome.runtime.connectNative = () => {
+      const ls = [];
+      return {
+        onMessage: { addListener: (f) => ls.push(f), removeListener() {} },
+        onDisconnect: { addListener() {}, removeListener() {} },
+        postMessage(m) {
+          window.__fakeSent.push(JSON.parse(JSON.stringify(m)));
+          const reply = (x) => setTimeout(() => ls.forEach((f) => f(x)), 0);
+          if (m.type === 'ping') {
+            reply({ type: 'pong', session: !!m.session, hostVersion: '2.1.0', platform: 'windows', features: feats, curlB64: '', pathB64: '', sshB64: '', sshPathB64: '' });
+          } else if (m.type === 'sshTest') {
+            window.__fakeTests += 1;
+            const n = window.__fakeTests;
+            if (n === 1) reply({ type: 'sshError', id: m.id, exitCode: 255, messageB64: b64('No ED25519 host key is known for bastion and you have requested strict checking.\r\nHost key verification failed.\r\nkex_exchange_identification: Connection closed by remote host\r\n'), pathB64: '' });
+            else if (n === 2) reply({ type: 'sshError', id: m.id, exitCode: 255, messageB64: b64('No ED25519 host key is known for 10.0.0.5 and you have requested strict checking.\r\nHost key verification failed.\r\n'), pathB64: '' });
+            else reply({ type: 'sshOk', id: m.id, connectMs: 1500, logB64: '', fingerprintB64: b64('256 SHA256:tgtE2E 10.0.0.5 (ED25519)'), jumpFingerprintB64: b64('256 SHA256:jmpE2E bastion (ED25519)'), pathB64: '' });
+          } else if (m.type === 'sshScan') {
+            const via = !!m.ssh.jump;
+            reply({ type: 'sshScanned', id: m.id,
+              keysB64: b64(via ? '10.0.0.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFtgt' : 'bastion ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFjmp'),
+              fingerprintsB64: b64(via ? '256 SHA256:tgtE2E 10.0.0.5 (ED25519)' : '256 SHA256:jmpE2E bastion (ED25519)'), errB64: '' });
+          } else if (m.type === 'sshTrust') {
+            reply({ type: 'sshTrusted', id: m.id, added: 1 });
+          } else if (m.type === 'sshForget') {
+            reply({ type: 'sshForgot', id: m.id, removed: 1 });
+          }
+        },
+        disconnect() {},
+      };
+    };
+  }, features);
+}
+
+await check('SSH 확장 ④: 환경 화면 — 중계 서버 거치기를 켜면 주소·포트·사용자·로그인 방식 칸, 대상 서버와 같으면 안내, 키 파일로 바꾸면 키 칸·키 확인', async () => {
+  const r = await ev(page, async () => {
+    const app = window.csApp;
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    const env = app.createEnvironment('중계화면');
+    env.ssh = { enabled: true, host: '10.0.0.5', port: 22, user: 'deploy' };
+    app.openEnvironment(env.id);
+    await sleep(300);
+    const tab = app.tabs.find((t) => t.type === 'environment' && t.refId === env.id);
+    const el = () => app.views.get(tab.id).el;
+    const out = { before: !!el().querySelector('.ssh-jump'), onText: (el().querySelector('.ssh-jump-on') || {}).innerText || '' };
+    el().querySelector('.ssh-jump-on input').click();
+    await sleep(250);
+    const box = () => el().querySelector('.ssh-jump');
+    out.labels = [...box().querySelectorAll('.ssh-field .field-label')].map((x) => x.textContent.trim());
+    const input = (label) => [...box().querySelectorAll('.ssh-field')].find((f) => f.querySelector('.field-label').textContent.trim() === label).querySelector('input');
+    const type = async (label, v) => {
+      const i = input(label);
+      i.value = v;
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(50);
+    };
+    await type('중계 서버 주소', '10.0.0.5');
+    await type('사용자', 'deploy');
+    out.same = box().querySelector('.ssh-jump-problem').textContent;
+    await type('중계 서버 주소', 'bastion.corp');
+    await type('사용자', 'hong');
+    await type('포트', '2222');
+    out.ok = box().querySelector('.ssh-jump-problem').textContent;
+    out.pwDisabled = input('비밀번호').disabled;
+    [...box().querySelectorAll('.ssh-auth input[type=radio]')].find((x) => x.value === 'key').click();
+    await sleep(250);
+    out.keyLabels = [...box().querySelectorAll('.ssh-field .field-label')].map((x) => x.textContent.trim());
+    out.keyBtn = [...box().querySelectorAll('button')].some((b) => b.textContent.includes('키 확인'));
+    await type('키 파일', '\\\\srv\\share\\jump_id');
+    out.unc = box().querySelector('.ssh-jump-problem').textContent;
+    await type('키 파일', 'C:\\Users\\hong\\.ssh\\jump_id');
+    out.saved = JSON.parse(JSON.stringify(env.ssh.jump));
+    await app.store.flush();
+    const st = await chrome.storage.local.get('environments');
+    out.stored = st.environments.find((e) => e.id === env.id).ssh.jump;
+    return out;
+  });
+  assert(!r.before && /중계 서버\(점프 호스트\) 거치기/.test(r.onText) && /게이트웨이는 지원하지 않습니다/.test(r.onText), JSON.stringify(r));
+  assert(['중계 서버 주소', '포트', '사용자', '비밀번호'].every((l) => r.labels.includes(l)), JSON.stringify(r.labels));
+  assert(/대상 서버와 같습니다/.test(r.same) && r.ok === '' && r.pwDisabled === false, JSON.stringify(r));
+  assert(r.keyLabels.includes('키 파일') && !r.keyLabels.includes('비밀번호') && r.keyBtn, JSON.stringify(r.keyLabels));
+  assert(/네트워크 경로/.test(r.unc), r.unc);
+  const want = { enabled: true, host: 'bastion.corp', port: 2222, user: 'hong', auth: 'key', keyPath: 'C:\\Users\\hong\\.ssh\\jump_id', legacy: false };
+  assert(JSON.stringify(r.saved) === JSON.stringify(want), JSON.stringify(r.saved));
+  assert(r.stored.enabled === true && r.stored.host === 'bastion.corp' && r.stored.port === 2222 && r.stored.auth === 'key', JSON.stringify(r.stored));
+});
+
+await check('SSH 확장 ④: 처음 접속 — 비밀번호는 중계 서버 것부터 묻고, 지문은 중계 서버 → 대상 서버(중계를 거쳐) 차례로 확인한 뒤 성공', async () => {
+  await fakeJumpHelper(page);
+  try {
+    const r = await ev(page, async () => {
+      const app = window.csApp;
+      const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+      const keep = app.ui.helperStatus;
+      try {
+        app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.1.0', platform: 'windows', features: ['kbdOptIn', 'key', 'prompt', 'jump'] });
+        const env = app.createEnvironment('중계흐름');
+        env.ssh = { enabled: true, host: '10.0.0.5', port: 22, user: 'deploy', jump: { enabled: true, host: 'bastion', port: 22, user: 'hong' } };
+        let res = null;
+        app.testSshFor(env).then((x) => (res = x), (e) => (res = { thrown: e.message }));
+        const dialogs = [];
+        for (let i = 0; i < 150 && !res; i++) {
+          await sleep(100);
+          const dlg = [...document.querySelectorAll('.modal')].pop();
+          if (!dlg) continue;
+          const title = dlg.querySelector('.modal-title').textContent.trim();
+          const sub = (dlg.querySelector('.modal-sub') || {}).textContent || '';
+          if (/비밀번호$/.test(title)) {
+            dialogs.push(`${title} | ${sub}`);
+            dlg.querySelector('input[type=password]').value = title.startsWith('중계') ? 'jpw-e2e' : 'tpw-e2e';
+            [...dlg.querySelectorAll('button')].find((b) => b.textContent.trim() === '연결').click();
+          } else if (/처음 접속하는/.test(title)) {
+            dialogs.push(`${title} | ${sub} | ${dlg.querySelector('.hostkey-list').innerText.trim()} | ${/중계 서버 hong@bastion:22 를 거쳐/.test(dlg.innerText) ? 'via' : '-'}`);
+            [...dlg.querySelectorAll('button')].find((b) => b.textContent.includes('지문이 같습니다')).click();
+          }
+        }
+        const sent = window.__fakeSent;
+        return {
+          res, dialogs,
+          tests: sent.filter((m) => m.type === 'sshTest').map((m) => ({ pw: m.ssh.password, jpw: m.ssh.jump && m.ssh.jump.password, jhost: m.ssh.jump && m.ssh.jump.host })),
+          scans: sent.filter((m) => m.type === 'sshScan').map((m) => `${m.ssh.host}${m.ssh.jump ? ' via ' + m.ssh.jump.host : ''}`),
+          trusts: sent.filter((m) => m.type === 'sshTrust').map((m) => `${m.ssh.host}: ${m.keys.split(' ')[0]}`),
+          remembered: Object.keys(app.sshSecret(env) || {}).filter((k) => /assword|assphrase/.test(k)).sort(),
+        };
+      } finally {
+        app.ui.helperStatus = keep;
+      }
+    });
+    assert(r.res && r.res.ok === true, '연결 테스트 결과: ' + JSON.stringify(r.res) + ' 창: ' + JSON.stringify(r.dialogs));
+    assert(r.res.jumpFingerprint === '256 SHA256:jmpE2E bastion (ED25519)', JSON.stringify(r.res));
+    assert(r.dialogs.length === 4, JSON.stringify(r.dialogs));
+    assert(/^중계 서버 비밀번호 \| .*중계 hong@bastion:22/.test(r.dialogs[0]) && /^SSH 비밀번호 \| .*deploy@10\.0\.0\.5:22/.test(r.dialogs[1]), JSON.stringify(r.dialogs));
+    assert(/^처음 접속하는 중계 서버 \| .*중계 hong@bastion:22 \| 256 SHA256:jmpE2E/.test(r.dialogs[2]) && r.dialogs[2].endsWith('| -'), r.dialogs[2]);
+    assert(/^처음 접속하는 SSH 서버 \| .*deploy@10\.0\.0\.5:22 \| 256 SHA256:tgtE2E/.test(r.dialogs[3]) && r.dialogs[3].endsWith('| via'), r.dialogs[3]);
+    assert(JSON.stringify(r.scans) === JSON.stringify(['bastion', '10.0.0.5 via bastion']), JSON.stringify(r.scans));
+    assert(JSON.stringify(r.trusts) === JSON.stringify(['bastion: bastion', '10.0.0.5: 10.0.0.5']), JSON.stringify(r.trusts));
+    assert(r.tests.length === 3 && r.tests.every((t) => t.pw === 'tpw-e2e' && t.jpw === 'jpw-e2e' && t.jhost === 'bastion'), JSON.stringify(r.tests));
+    assert(JSON.stringify(r.remembered) === JSON.stringify(['jumpPassword', 'password']), JSON.stringify(r.remembered));
+  } finally {
+    await restoreHelper(page);
+  }
+});
+
+await check('SSH 확장 ④: 중계 서버 로그인 실패는 중계 서버 비밀번호만 잊음 · jump 기능이 없는 도우미는 설치 안내, macOS 도우미는 "아직 Windows 만"', async () => {
+  const r = await ev(page, async () => {
+    const app = window.csApp;
+    const keep = app.ui.helperStatus;
+    try {
+      const env = app.createEnvironment('중계실패');
+      env.ssh = { enabled: true, host: '10.0.0.5', port: 22, user: 'deploy', jump: { enabled: true, host: 'bastion', port: 22, user: 'hong' } };
+      app.rememberSshSecret(env, { password: 'tpw', jumpPassword: 'jpw' });
+      app.forgetSshSecret(env.id, 'jump');
+      const afterJump = Object.keys(app.sshSecret(env) || {}).filter((k) => /assword/.test(k));
+      // 중계 서버를 바꾸면 기억한 비밀은 쓰지 않음
+      env.ssh.jump.host = 'bastion2';
+      const out = { afterJump, afterChange: app.sshSecret(env) };
+      app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.1.0', platform: 'windows', features: ['kbdOptIn', 'key', 'prompt'] });
+      try {
+        await app.ensureSshHelper({ host: 'h', user: 'u', jump: { enabled: true, host: 'b', user: 'j' } });
+      } catch (e) {
+        out.old = { code: e.code, message: e.message, hint: e.hint };
+      }
+      app.ui.helperStatus = async () => ({ ok: true, hostVersion: '2.1.0', platform: 'darwin', features: ['kbdOptIn', 'key'] });
+      try {
+        await app.ensureSshHelper({ host: 'h', user: 'u', jump: { enabled: true, host: 'b', user: 'j' } });
+      } catch (e) {
+        out.mac = { code: e.code, message: e.message, hint: e.hint };
+      }
+      return out;
+    } finally {
+      app.ui.helperStatus = keep;
+    }
+  });
+  assert(JSON.stringify(r.afterJump) === JSON.stringify(['password']), JSON.stringify(r));
+  assert(r.afterChange === null, '중계 서버가 바뀌면 기억한 비밀을 버림: ' + JSON.stringify(r.afterChange));
+  assert(r.old && r.old.code === 'HOST_OUTDATED' && /중계 서버\(점프 호스트\)를 지원하지 않습니다/.test(r.old.message), JSON.stringify(r.old));
+  assert(r.mac && r.mac.code === 'SSH_JUMP_UNSUPPORTED' && /Windows 도우미에서만/.test(r.mac.hint), JSON.stringify(r.mac));
 });
 
 await check('앱 탭을 하나 더 열면 먼저 열린 탭은 저장을 멈추고 안내를 띄움', async () => {

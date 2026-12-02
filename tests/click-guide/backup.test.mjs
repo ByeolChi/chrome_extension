@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 const LIB = new URL('../../click-guide/src/lib/', import.meta.url);
 const { createZip, crc32 } = await import(new URL('zip.js', LIB).href);
 const { readZip } = await import(new URL('unzip.js', LIB).href);
-const { validateBackup, settingsForBackup, BACKUP_FORMAT } = await import(new URL('../common/backup.js', LIB).href);
+const { validateBackup, settingsForBackup, sessionForBackup, BACKUP_FORMAT } = await import(new URL('../common/backup.js', LIB).href);
 
 const enc = new TextEncoder();
 const bytes = (n, seed = 7) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed) & 0xff);
@@ -98,4 +98,14 @@ test('백업의 설정에서 AI API 키를 뺌 (다른 설정은 그대로)', ()
   assert.equal(out.lang, 'en');
   assert.equal(out.maxImageWidth, 1920);
   assert.equal(s.ai.apiKey, 'sk-secret'); // 원본은 건드리지 않음
+});
+
+test('백업에 넣는 가이드: 이어서 녹화가 남긴 임시 기록(다시 녹화로 바꾼 옛 단계·한 번 띄울 알림)은 뺌', () => {
+  const s = {
+    id: 'ses_1', name: '주문하기', stepCount: 2, revisions: [{ version: '1.0' }],
+    replaced: { step: { id: 'stp_old', shotId: 'shot_old' }, at: 1, newId: 'stp_new' },
+    continued: { mode: 'append', ids: ['stp_new'], at: 1, n: 1 }
+  };
+  assert.deepEqual(sessionForBackup(s), { id: 'ses_1', name: '주문하기', stepCount: 2, revisions: [{ version: '1.0' }] });
+  assert.equal(s.replaced.newId, 'stp_new'); // 원본은 건드리지 않음
 });

@@ -7,6 +7,8 @@ import { getSettings, migrateApiKey } from '../common/settings.js';
 import { describeStep, suggestGuideTitle } from '../common/describe.js';
 import { localPageTitle } from '../common/util.js';
 import { fieldClicksToMerge } from '../common/steps.js';
+import { arrangeContinued, replacementPatch, continueUrl, canRerecord, isReplacement, stepKind } from '../common/continue.js';
+import { fromCleanShot, checkImageDataUrl, inboxMeta, INBOX_KEY, INBOX_MAX, IMAGE_MAX_SIDE } from '../common/inbox.js';
 import * as db from '../common/db.js';
 import '../shared/redact-core.js';   // 공용 가리기 코어 → globalThis.RedactCore (CleanShot Picker 와 같은 코드)
 
@@ -20,7 +22,9 @@ const RECORDER_ID = 'cg-recorder';
 const RECORDER_FILES = ['src/shared/redact-core.js', 'src/content/cues.js', 'src/content/recorder.js'];
 const EMPTY_STATE = {
   recording: false, paused: false, sessionId: null,
-  stepCount: 0, tabIds: [], windowId: null, lastUrl: '', startedAt: 0
+  stepCount: 0, tabIds: [], windowId: null, lastUrl: '', startedAt: 0,
+  cont: null,   // 이어서 녹화: { mode, baseCount, at, replaceId, replaceKind, replaceTitle } (새 가이드 녹화는 null)
+  run: ''       // 이번 녹화의 표식 ('기록 버리고 중단' 뒤에 늦게 끝난 저장을 가려낸다)
 };
 
 /* ------------------------------------------------------------------ */
@@ -79,12 +83,38 @@ function contentSettings(cfg) {
 async function contentView(tabId, st) {
   const state = st || await getState();
   const isTarget = !!(state.recording && tabId != null && (state.tabIds || []).includes(tabId));
+  const cont = state.cont || null;
   return {
-    state: { recording: !!state.recording, paused: !!state.paused, stepCount: state.stepCount || 0 },
+    state: {
+      recording: !!state.recording, paused: !!state.paused,
+      stepCount: shownCount(state),
+      // 이어서 녹화면 녹화 바가 "이어서 녹화 · n단계 추가" / "다시 녹화: ‘제목’" 으로 보인다
+      cont: cont ? { mode: cont.mode, title: cont.replaceTitle || '' } : null
+    },
     isTarget,
     settings: isTarget ? contentSettings(await settings()) : null,
     bar: isTarget ? await barState() : null
   };
+}
+
+/* 녹화 바·배지에 보일 단계 수. 이어서 녹화는 새로 녹화한 단계만 센다 */
+function shownCount(state) {
+  const base = state && state.cont ? state.cont.baseCount || 0 : 0;
+  return Math.max(0, ((state && state.stepCount) || 0) - base);
+}
+
+/* 확장 아이콘 배지: 녹화 중이면 단계 수(빨강, 일시정지는 주황), 아니면 아직 넣지 않은 받은 화면 수(파랑) */
+async function paintBadge(state) {
+  try {
+    if (state && state.recording) {
+      await chrome.action.setBadgeBackgroundColor({ color: state.paused ? '#ffb020' : '#ff3b30' });
+      await chrome.action.setBadgeText({ text: String(shownCount(state)) });
+      return;
+    }
+    const n = (await readInbox()).length;
+    await chrome.action.setBadgeBackgroundColor({ color: '#2f6fec' });
+    await chrome.action.setBadgeText({ text: n ? String(n) : '' });
+  } catch (_) { /* noop */ }
 }
 
 const EXT_ORIGIN = chrome.runtime.getURL('');
@@ -134,10 +164,7 @@ function cancelBroadcast() { if (bcTimer) { clearTimeout(bcTimer); bcTimer = nul
 /* 녹화를 끝내면 state.tabIds 가 비므로, 그대로 두면 '종료됐다'는 사실이
  * 정작 바가 떠 있는 탭에 전달되지 않는다. 그래서 대상 탭을 따로 받을 수 있게 한다. */
 async function broadcast(state, targetTabIds) {
-  try {
-    await chrome.action.setBadgeBackgroundColor({ color: state.paused ? '#ffb020' : '#ff3b30' });
-    await chrome.action.setBadgeText({ text: state.recording ? String(state.stepCount || 0) : '' });
-  } catch (_) { /* noop */ }
+  await paintBadge(state);
   const targets = targetTabIds && targetTabIds.length ? targetTabIds : (state.tabIds || []);
   for (const tabId of targets) {
     try {
@@ -412,21 +439,21 @@ function stepRects(payload, shot) {
 
 /* 캡처를 큐에 넣는 순간 세션과 순번을 확정해 둔다.
  * 저장이 녹화 종료보다 늦게 끝나도 단계가 사라지지 않는다. */
-let slotBook = null;   // { sessionId, next }
+let slotBook = null;   // { sessionId, next, run }
 
 /* 메시지가 도착한 순서 그대로, await 이전에 순번을 확보한다. */
 function reserveSlotSync() {
   if (!slotBook) return null;
-  return { sessionId: slotBook.sessionId, index: slotBook.next++ };
+  return { sessionId: slotBook.sessionId, index: slotBook.next++, run: slotBook.run };
 }
 
 async function reserveSlot() {
   if (!slotBook) {
     const st = await getState();
     if (!st.sessionId) return null;
-    slotBook = { sessionId: st.sessionId, next: st.stepCount || 0 };
+    slotBook = { sessionId: st.sessionId, next: st.stepCount || 0, run: st.run || st.sessionId };
   }
-  return { sessionId: slotBook.sessionId, index: slotBook.next++ };
+  return { sessionId: slotBook.sessionId, index: slotBook.next++, run: slotBook.run };
 }
 
 /* 잡아 둔 순번을 쓰지 못하게 됐을 때, 그 뒤로 다른 순번이 나가지 않았으면 되돌린다 */
@@ -443,12 +470,14 @@ function isRecordingTabSync(sender) {
   return !!(sender && sender.tab && (st.tabIds || []).includes(sender.tab.id));
 }
 
-/* '기록 버리고 중단'한 세션. 늦게 끝난 저장이 지운 세션에 단계를 다시 쓰지 않게 한다. */
+/* '기록 버리고 중단'한 녹화(표식 run). 늦게 끝난 저장이 지운 녹화에 단계를 다시 쓰지 않게 한다.
+ * 이어서 녹화는 가이드를 지우지 않으므로 가이드가 아니라 녹화 한 번을 가린다 (같은 가이드에 다시 이어서 녹화할 수 있게) */
 const discarded = new Set();
+const runOf = (slot) => (slot && (slot.run || slot.sessionId)) || '';
 
 async function addStep(payload, shot, slot) {
   payload.nrect = stepRects(payload, shot);
-  if (!slot || !slot.sessionId || discarded.has(slot.sessionId)) return null;
+  if (!slot || !slot.sessionId || discarded.has(runOf(slot))) return null;
   const cfg = await settings();
   // 로컬 파일 페이지의 제목에 경로가 들어 있으면(폴더 목록 'C:\Users\…\의 색인' 등) 파일 이름으로 바꾼다
   payload.title = localPageTitle(payload.title || '', payload.url || '');
@@ -495,7 +524,7 @@ async function addStep(payload, shot, slot) {
   step.description = d.description;
 
   await db.putStep(step);
-  if (discarded.has(slot.sessionId)) {   // 저장하는 사이에 기록을 버렸다
+  if (discarded.has(runOf(slot))) {   // 저장하는 사이에 기록을 버렸다
     try { await db.deleteStep(step); } catch (_) { /* noop */ }
     return null;
   }
@@ -503,6 +532,12 @@ async function addStep(payload, shot, slot) {
   const st = await getState();
   if (st.sessionId === slot.sessionId) {
     await setState({ stepCount: Math.max(st.stepCount, slot.index + 1), lastUrl: payload.url || st.lastUrl }, { quiet: true });
+    // 다시 녹화: 갈음할 단계와 같은 종류의 동작을 녹화했으면 저절로 끝낸다.
+    // 저장 큐 밖에서 부른다 (녹화 끝내기가 저장 큐를 기다리므로, 여기서 기다리면 서로 기다린다)
+    const c = st.cont;
+    if (c && c.mode === 'replace' && st.recording && (st.run || st.sessionId) === runOf(slot) && isReplacement(c.replaceKind, step)) {
+      setTimeout(() => { stopRecording({ openEditor: true }).catch((e) => console.warn('[ClickGuide] 다시 녹화 끝내기 실패', e)); }, 0);
+    }
   }
   return step;
 }
@@ -618,7 +653,8 @@ async function repairContentScript(tabId) {
   await ensureContentScript(tabId);
 }
 
-async function startRecording(tab) {
+/* session·cont 를 주면 이어서 녹화: 있는 가이드에 단계 번호 cont.baseCount 부터 쌓는다 (자리는 끝낼 때 잡는다) */
+async function startRecording(tab, { session: existing = null, cont = null } = {}) {
   // 녹화할 수 없는 탭이면 가이드를 만들기 전에 돌려보낸다 (빈 가이드가 남지 않도록)
   const early = tab ? await unrecordableReason(tab) : '녹화할 탭을 찾지 못했습니다.';
   if (early) return { session: null, attached: false, reason: early, tab };
@@ -626,19 +662,22 @@ async function startRecording(tab) {
   const cfg = await settings();
   slotBook = null;
   frameCache = null;
-  const session = await db.createSession({
+  const session = existing || await db.createSession({
     name: '',
     startUrl: tab.url,
     lang: cfg.lang
   });
+  const base = cont ? cont.baseCount : 0;
+  const run = newToken();
   await setState({
     ...EMPTY_STATE,
     recording: true, paused: false,
-    sessionId: session.id, stepCount: 0,
+    sessionId: session.id, stepCount: base,
     tabIds: [tab.id], windowId: tab.windowId,
-    lastUrl: tab.url, startedAt: Date.now()
+    lastUrl: tab.url, startedAt: Date.now(),
+    cont, run
   });
-  slotBook = { sessionId: session.id, next: 0 };
+  slotBook = { sessionId: session.id, next: base, run };
   await registerRecorder();
   ensureTabWatch();
 
@@ -649,7 +688,7 @@ async function startRecording(tab) {
     reason = inj.ok
       ? '이 탭에 녹화 바를 띄우지 못했습니다. 페이지를 새로고침한 뒤 다시 시작해 주세요.'
       : `이 탭에 접근할 수 없습니다 — ${inj.error}`;
-    // 바를 띄우지 못했으면 시작하지 않은 것으로 되돌린다 (빈 가이드와 녹화 상태를 남기지 않음)
+    // 바를 띄우지 못했으면 시작하지 않은 것으로 되돌린다 (빈 가이드와 녹화 상태를 남기지 않음. 이어서 녹화는 가이드를 그대로 둔다)
     await stopRecording({ openEditor: false, discard: true });
     return { session: null, attached: false, reason, tab };
   }
@@ -659,12 +698,20 @@ async function startRecording(tab) {
   return { session, attached, reason, tab };
 }
 
-/* discard: true 면 이번 녹화를 가이드로 남기지 않고 지운다 ('기록 버리고 중단') */
-async function stopRecording({ openEditor = true, discard = false } = {}) {
+/* 녹화 끝내기는 한 번에 하나만 (다시 녹화가 저절로 끝내는 것과 사용자가 [완료]를 누른 것이 겹쳐도) */
+let stopping = null;
+function stopRecording(opts) {
+  if (!stopping) stopping = finishRecording(opts).finally(() => { stopping = null; });
+  return stopping;
+}
+
+/* discard: true 면 이번 녹화를 남기지 않는다 ('기록 버리고 중단'). 새 가이드는 지우고, 이어서 녹화는 새로 녹화한 단계만 지운다 */
+async function finishRecording({ openEditor = true, discard = false } = {}) {
   const st = await getState();
   const sessionId = st.sessionId;
+  const cont = st.cont || null;
   const recordedTabs = [...(st.tabIds || [])];   // 바를 치우라고 알려야 할 탭들
-  if (discard && sessionId) discarded.add(sessionId);
+  if (discard && sessionId) discarded.add(st.run || sessionId);
   // 아직 저장 중인 단계가 있으면 기다린다 (마지막 클릭이 유실되지 않도록)
   await Promise.race([captureChain.catch(() => {}), sleep(6000)]);
   await Promise.race([Promise.allSettled([...postCapture]), sleep(6000)]);
@@ -672,7 +719,13 @@ async function stopRecording({ openEditor = true, discard = false } = {}) {
   slotBook = null;
   frameCache = null;
   if (sessionId && discard) {
-    try { await db.deleteSession(sessionId); } catch (e) { console.warn('[ClickGuide] 기록 삭제 실패', e); }
+    if (cont) {
+      try { await dropNewSteps(sessionId, cont.baseCount); } catch (e) { console.warn('[ClickGuide] 새로 녹화한 단계 지우기 실패', e); }
+    } else {
+      try { await db.deleteSession(sessionId); } catch (e) { console.warn('[ClickGuide] 기록 삭제 실패', e); }
+    }
+  } else if (sessionId && cont) {
+    try { await settleContinued(sessionId, cont); } catch (e) { console.warn('[ClickGuide] 이어서 녹화한 단계 정리 실패', e); }
   } else if (sessionId) {
     let steps = await db.getSteps(sessionId);
     // 입력란을 클릭한 단계 바로 뒤에 그 칸의 입력 단계가 있으면 클릭 단계를 뺀다 (입력 단계가 같은 칸을 하이라이트함)
@@ -697,9 +750,239 @@ async function stopRecording({ openEditor = true, discard = false } = {}) {
   stopTabWatch();
   await unregisterRecorder();
   if (openEditor && !discard && sessionId) {
-    await chrome.tabs.create({ url: chrome.runtime.getURL(`src/editor/editor.html?session=${sessionId}`) });
+    if (cont) await showRecordedGuide(sessionId);
+    else await chrome.tabs.create({ url: chrome.runtime.getURL(`src/editor/editor.html?session=${sessionId}`) });
   }
   return discard ? null : sessionId;
+}
+
+/* ------------------------------------------------------------------ */
+/* 이어서 녹화                                                           */
+/* ------------------------------------------------------------------ */
+/* 이미 있는 가이드에 단계를 더 녹화한다 (편집기 [이어서 녹화]·단계 메뉴, 팝업의 "기존 가이드에 이어서 녹화").
+ * 녹화하는 동안 새 단계는 시작 때 단계 수(baseCount)부터 번호를 받아 뒤에 쌓이고, 끝낼 때 continue.js 가 자리를 잡는다.
+ * 다시 녹화(replace)는 갈음할 단계와 같은 종류의 동작을 녹화하면 저절로 끝난다 (addStep). */
+const BUSY_ERROR = '이미 녹화하는 중입니다. 지금 녹화를 마친 뒤 다시 시작해 주세요.';
+const OPEN_WAIT_MS = 15000;
+let starting = false;   // 녹화 시작이 겹치지 않게 (두 번 누름 등)
+
+/* mode: append(맨 끝에) / insert(at = 넣을 자리) / replace(stepId 한 단계를 다시).
+ * tabId 를 주면(팝업) 그 탭에서, 없으면(편집기) 그 자리 단계의 화면이 열린 탭을 찾고, 없으면 그 화면을 새 탭으로 연다 */
+async function continueRecording({ sessionId, mode, at, stepId, tabId = null }) {
+  const ses = sessionId ? await db.getSession(sessionId) : null;
+  if (!ses) return { ok: false, error: '가이드를 찾지 못했습니다.' };
+  mode = mode === 'insert' || mode === 'replace' ? mode : 'append';
+  const steps = await db.getSteps(sessionId);
+  // 번호를 0..n-1 로 고른다 (예전 버전에서 지우다 만 단계 등으로 번호가 비어 있을 수 있다)
+  if (steps.some((s, k) => s.index !== k)) {
+    steps.forEach((s, k) => { s.index = k; });
+    await db.putSteps(steps);
+  }
+  const n = steps.length;
+  let target = null;
+  if (mode === 'replace') {
+    target = steps.find((s) => s.id === stepId) || null;
+    if (!target) return { ok: false, error: '다시 녹화할 단계를 찾지 못했습니다.' };
+    if (!canRerecord(target)) return { ok: false, error: '메모·받은 화면 단계는 다시 녹화할 동작이 없습니다. 이 단계 뒤에 이어서 녹화해 주세요.' };
+    at = target.index;
+  } else if (mode === 'insert') {
+    const v = Number(at);
+    at = Math.max(0, Math.min(n, Number.isFinite(v) ? Math.trunc(v) : n));
+  } else {
+    at = n;
+  }
+
+  let tab = null;
+  if (tabId != null) {
+    try { tab = await chrome.tabs.get(tabId); } catch (_) { tab = null; }
+    if (!tab) return { ok: false, error: '녹화할 탭을 찾지 못했습니다.' };
+    const why = await unrecordableReason(tab);
+    if (why) return { ok: false, error: why };
+  } else {
+    const url = continueUrl(steps, { mode, at });
+    if (!url) {
+      return { ok: false, error: '이 자리의 단계에 화면 주소가 없어 어디서 녹화할지 모릅니다. 녹화할 웹페이지를 연 뒤 확장 아이콘의 [기존 가이드에 이어서 녹화]로 시작해 주세요.' };
+    }
+    if (!(await isRecordableUrl(url))) {
+      return { ok: false, error: '로컬 파일 화면을 녹화하려면 확장 프로그램 관리에서 ClickGuide 의 “파일 URL에 대한 액세스 허용”을 켜 주세요.' };
+    }
+    tab = await findTabFor(url);
+    if (tab) {
+      try {
+        tab = await chrome.tabs.update(tab.id, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true });
+      } catch (_) { /* 창을 앞으로 못 가져와도 녹화는 한다 */ }
+    } else {
+      tab = await openAndWait(url);
+      if (!tab) return { ok: false, error: '녹화할 화면을 열지 못했습니다.' };
+    }
+  }
+
+  if (await getPlay()) await stopPlayback();   // 따라하기와 녹화는 함께 하지 않는다
+  const cont = {
+    mode, baseCount: n, at,
+    replaceId: target ? target.id : '',
+    replaceKind: target ? stepKind(target) : '',
+    replaceTitle: target ? String(target.title || '').replace(/\s+/g, ' ').trim().slice(0, 40) : ''
+  };
+  const r = await startRecording(tab, { session: ses, cont });
+  if (!r.attached) return { ok: false, error: r.reason || '이 탭에 녹화 바를 띄우지 못했습니다.' };
+  return { ok: true, sessionId, tabId: tab.id, mode, at };
+}
+
+/* 그 화면이 열린 탭: 출처(호스트·포트)와 화면(경로·해시 주소·바뀌지 않는 쿼리)이 같은 탭 중 가장 최근에 본 것 */
+async function findTabFor(url) {
+  let want;
+  try { want = new URL(url); } catch (_) { return null; }
+  let tabs = [];
+  try { tabs = await chrome.tabs.query({}); } catch (_) { return null; }
+  const hits = tabs.filter((t) => {
+    try { return !!t.url && new URL(t.url).origin === want.origin && sameRoute(t.url, url); } catch (_) { return false; }
+  });
+  hits.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return hits[0] || null;
+}
+
+/* 새 탭으로 열고 다 읽을 때까지(최대 15초) 기다린다. 다 읽지 못해도 탭은 돌려준다 (녹화 바를 못 띄우면 그때 알린다) */
+async function openAndWait(url, ms = OPEN_WAIT_MS) {
+  let tab;
+  try { tab = await chrome.tabs.create({ url, active: true }); } catch (_) { return null; }
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { chrome.tabs.onUpdated.removeListener(onUpd); } catch (_) { /* noop */ }
+      resolve();
+    };
+    const loaded = (t) => { if (t && t.status === 'complete' && !t.pendingUrl && t.url && t.url !== 'about:blank') finish(); };
+    const onUpd = (id, info) => { if (id === tab.id && info.status === 'complete') chrome.tabs.get(id).then(loaded, finish); };
+    const timer = setTimeout(finish, ms);
+    chrome.tabs.onUpdated.addListener(onUpd);
+    chrome.tabs.get(tab.id).then(loaded, finish);
+  });
+  try { return await chrome.tabs.get(tab.id); } catch (_) { return null; }
+}
+
+/* 이어서 녹화를 버릴 때: 새로 녹화한 단계(번호 ≥ 시작 때 단계 수)만 스크린샷과 함께 지운다 */
+async function dropNewSteps(sessionId, baseCount) {
+  const steps = await db.getSteps(sessionId);
+  for (const s of steps) if (s.index >= baseCount) await db.deleteStep(s);
+  const keep = steps.filter((s) => s.index < baseCount);
+  keep.forEach((s, k) => { s.index = k; });
+  await db.putSteps(keep);
+  await db.updateSession(sessionId, { stepCount: keep.length });
+}
+
+/* 이어서 녹화를 끝낼 때: 새 단계를 제자리에 놓고(continue.js), 편집기가 한 번 띄울 알림(continued)을 남긴다.
+ * 다시 녹화로 바꾼 옛 단계는 단계 목록에서 빼되 스크린샷은 남겨 session.replaced 에 둔다 — 편집기가 [되돌리기]로 받아 간다 */
+async function settleContinued(sessionId, cont) {
+  const r = arrangeContinued(await db.getSteps(sessionId), cont);
+  for (const s of r.drop) await db.deleteStep(s);
+  const patch = {};
+  if (r.replaced && r.pick) {
+    Object.assign(r.pick, replacementPatch(r.replaced));
+    await db.deleteStep(r.replaced, { keepShot: true });
+    // 전에 바꾸고 편집기가 받아 가지 않은 옛 단계의 스크린샷은 지운다 (쓰는 단계가 없을 때만)
+    const ses = await db.getSession(sessionId);
+    const prev = ses && ses.replaced && ses.replaced.step;
+    if (prev && prev.shotId && ![...r.order, ...r.drop].some((s) => s.shotId === prev.shotId)) await db.deleteShot(prev.shotId);
+    patch.replaced = { step: r.replaced, at: Date.now(), newId: r.pick.id };
+  }
+  r.order.forEach((s, k) => { s.index = k; });
+  await db.putSteps(r.order);
+  patch.stepCount = r.order.length;
+  patch.continued = {
+    mode: cont.mode, ids: r.added.map((s) => s.id), n: r.added.length, at: Date.now(),
+    replacedId: r.replaced ? r.replaced.id : '',
+    missed: cont.mode === 'replace' && !r.pick
+  };
+  await db.updateSession(sessionId, patch);
+  return r.order;
+}
+
+/* 이어서 녹화를 끝낸 뒤: 그 가이드를 연 편집기가 있으면 새로 읽게 하고 그 탭을 앞으로, 없으면 편집기를 새로 연다 */
+async function showRecordedGuide(sessionId) {
+  let r = null;
+  try { r = await chrome.runtime.sendMessage({ type: 'GUIDE_RECORDED', sessionId }); } catch (_) { r = null; }
+  if (r && r.ok && r.tabId != null) {
+    try {
+      const t = await chrome.tabs.update(r.tabId, { active: true });
+      if (t && t.windowId != null) await chrome.windows.update(t.windowId, { focused: true });
+      return;
+    } catch (_) { /* 그 사이 탭이 닫힘 */ }
+  }
+  await chrome.tabs.create({ url: chrome.runtime.getURL(`src/editor/editor.html?session=${sessionId}`) });
+}
+
+/* ------------------------------------------------------------------ */
+/* 받은 화면 (CleanShot Picker 의 "가이드로 보내기")                        */
+/* ------------------------------------------------------------------ */
+/* 다른 확장 중 CleanShot Picker(고정 ID)가 보낸 캡처만 받는다 (웹페이지는 보낼 수 없다: manifest 에 externally_connectable 없음).
+ * 그림은 이 확장의 설정(가로 크기·JPEG 품질)으로 다시 그려 스크린샷 저장소에 두고, 목록은 storage.local 'cg_inbox' 에 적는다.
+ * 편집기 위쪽 "받은 화면" 띠에서 가이드의 단계로 넣는다. 목록을 바꾸는 일은 여기서 한 번에 하나씩 한다 */
+let inboxChain = Promise.resolve();
+function inboxOp(fn) {
+  const p = inboxChain.then(fn, fn);
+  inboxChain = p.catch(() => {});
+  return p;
+}
+
+async function readInbox() {
+  try {
+    const g = await chrome.storage.local.get(INBOX_KEY);
+    return Array.isArray(g[INBOX_KEY]) ? g[INBOX_KEY] : [];
+  } catch (_) { return []; }
+}
+
+async function writeInbox(items) {
+  await chrome.storage.local.set({ [INBOX_KEY]: items });
+  await paintBadge(await getState());
+}
+
+const inboxFullError = () => `받은 화면이 ${INBOX_MAX}장 쌓여 더 받을 수 없습니다. ClickGuide 편집기 위쪽에서 가이드에 넣거나 버린 뒤 다시 보내 주세요.`;
+
+/* 받은 그림을 이 확장의 스크린샷처럼 다시 그린다 (가로 크기 제한, JPEG). 다시 그리면서 그림 밖의 데이터는 버려진다 */
+async function inboxShot(dataUrl, cfg) {
+  const blob = await (await fetch(dataUrl)).blob();
+  let bmp;
+  try { bmp = await createImageBitmap(blob); } catch (_) { throw new Error('그림을 열 수 없습니다.'); }
+  try {
+    if (!bmp.width || !bmp.height || bmp.width > IMAGE_MAX_SIDE || bmp.height > IMAGE_MAX_SIDE) throw new Error('그림 크기가 너무 큽니다.');
+    const scale = Math.min(1, (cfg.maxImageWidth || 1600) / bmp.width);
+    const w = Math.max(1, Math.round(bmp.width * scale));
+    const h = Math.max(1, Math.round(bmp.height * scale));
+    const canvas = new OffscreenCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';   // 투명한 곳은 흰색으로 (JPEG 에는 투명이 없다)
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    return { blob: await canvas.convertToBlob({ type: 'image/jpeg', quality: cfg.jpegQuality || 0.85 }), width: w, height: h };
+  } finally {
+    bmp.close();
+  }
+}
+
+/* CLICKGUIDE_INBOX_ADD { v: 1, image: data URL, pageUrl, pageTitle, at, area } → { ok, count, max, recording } 또는 { ok: false, error } */
+async function receiveShot(msg) {
+  if (!msg || msg.v !== 1) return { ok: false, error: 'ClickGuide 와 CleanShot Picker 의 버전이 맞지 않습니다. 둘 다 새 버전으로 올려 주세요.' };
+  const chk = checkImageDataUrl(msg.image);
+  if (!chk.ok) return { ok: false, error: chk.error };
+  if ((await readInbox()).length >= INBOX_MAX) return { ok: false, full: true, error: inboxFullError() };
+  let shot;
+  try { shot = await inboxShot(msg.image, await settings()); } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  const meta = inboxMeta(msg);
+  return inboxOp(async () => {
+    const items = await readInbox();
+    if (items.length >= INBOX_MAX) return { ok: false, full: true, error: inboxFullError() };
+    const shotId = db.uid('shot');
+    await db.putShot(shotId, shot.blob);
+    items.push({ id: db.uid('inb'), shotId, width: shot.width, height: shot.height, ...meta, from: 'cleanshot' });
+    await writeInbox(items);
+    const st = await getState();
+    return { ok: true, count: items.length, max: INBOX_MAX, recording: !!st.recording };
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -1075,29 +1358,75 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       case 'START': {
-        let tab = null;
-        if (msg.tabId) { try { tab = await chrome.tabs.get(msg.tabId); } catch (_) { tab = null; } }
-        if (!tab) {
-          // 서비스 워커에는 '현재 창'이 없으므로 마지막으로 포커스된 창을 기준으로 삼고,
-          // 확장/브라우저 내부 페이지는 건너뛴다.
-          const pick = async (q) => {
-            for (const t of await chrome.tabs.query(q)) if (await isRecordableUrl(t.url)) return t;
-            return null;
-          };
-          tab = await pick({ active: true, lastFocusedWindow: true })
-             || await pick({ active: true, currentWindow: true })
-             || await pick({ active: true });
-        }
-        if (!tab) {
-          sendResponse({ ok: false, error: '녹화할 웹페이지 탭을 찾지 못했습니다. 일반 웹페이지를 열고 다시 시도해 주세요.' });
+        if (starting) { sendResponse({ ok: false, error: BUSY_ERROR }); return; }
+        starting = true;
+        try {
+          if ((await getState()).recording) { sendResponse({ ok: false, error: BUSY_ERROR }); return; }
+          let tab = null;
+          if (msg.tabId) { try { tab = await chrome.tabs.get(msg.tabId); } catch (_) { tab = null; } }
+          if (!tab) {
+            // 서비스 워커에는 '현재 창'이 없으므로 마지막으로 포커스된 창을 기준으로 삼고,
+            // 확장/브라우저 내부 페이지는 건너뛴다.
+            const pick = async (q) => {
+              for (const t of await chrome.tabs.query(q)) if (await isRecordableUrl(t.url)) return t;
+              return null;
+            };
+            tab = await pick({ active: true, lastFocusedWindow: true })
+               || await pick({ active: true, currentWindow: true })
+               || await pick({ active: true });
+          }
+          if (!tab) {
+            sendResponse({ ok: false, error: '녹화할 웹페이지 탭을 찾지 못했습니다. 일반 웹페이지를 열고 다시 시도해 주세요.' });
+            return;
+          }
+          if (await getPlay()) await stopPlayback();   // 따라하기와 녹화는 함께 하지 않는다
+          const r = await startRecording(tab);
+          sendResponse({
+            ok: true, sessionId: r.session ? r.session.id : null, attached: r.attached,
+            reason: r.reason || '', tabTitle: tab.title || '', tabUrl: tab.url || ''
+          });
           return;
-        }
-        if (await getPlay()) await stopPlayback();   // 따라하기와 녹화는 함께 하지 않는다
-        const r = await startRecording(tab);
-        sendResponse({
-          ok: true, sessionId: r.session ? r.session.id : null, attached: r.attached,
-          reason: r.reason || '', tabTitle: tab.title || '', tabUrl: tab.url || ''
-        });
+        } finally { starting = false; }
+      }
+
+      /* 이어서 녹화: 확장 페이지(편집기·팝업)에서 { sessionId, mode, at, stepId, tabId } */
+      case 'CONTINUE': {
+        if (starting) { sendResponse({ ok: false, error: BUSY_ERROR }); return; }
+        starting = true;
+        try {
+          if ((await getState()).recording) { sendResponse({ ok: false, error: BUSY_ERROR }); return; }
+          sendResponse(await continueRecording({
+            sessionId: msg.sessionId, mode: msg.mode, at: msg.at, stepId: msg.stepId,
+            tabId: msg.tabId != null ? msg.tabId : null
+          }));
+        } finally { starting = false; }
+        return;
+      }
+
+      /* 받은 화면 목록 바꾸기: 편집기에서. TAKE 는 꺼내 돌려준다(dropShots 면 스크린샷도 지움), RESTORE 는 되돌리기 */
+      case 'INBOX_TAKE': {
+        const ids = Array.isArray(msg.ids) ? msg.ids.filter((x) => typeof x === 'string') : [];
+        sendResponse(await inboxOp(async () => {
+          const items = await readInbox();
+          const taken = items.filter((it) => ids.includes(it.id));
+          if (taken.length) await writeInbox(items.filter((it) => !ids.includes(it.id)));
+          if (msg.dropShots) {
+            for (const it of taken) { try { await db.deleteShot(it.shotId); } catch (_) { /* noop */ } }
+          }
+          return { ok: true, items: taken };
+        }));
+        return;
+      }
+      case 'INBOX_RESTORE': {
+        const back = (Array.isArray(msg.items) ? msg.items : [])
+          .filter((it) => it && typeof it.id === 'string' && typeof it.shotId === 'string');
+        sendResponse(await inboxOp(async () => {
+          const items = await readInbox();
+          const have = new Set(items.map((it) => it.id));
+          const next = items.concat(back.filter((it) => !have.has(it.id))).sort((a, b) => (a.at || 0) - (b.at || 0));
+          await writeInbox(next);
+          return { ok: true, count: next.length };
+        }));
         return;
       }
 
@@ -1490,6 +1819,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;   // 비동기 응답
 });
 
+/* 다른 확장에서 온 메시지: CleanShot Picker 의 "가이드로 보내기"만 받는다 */
+chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
+  if (!fromCleanShot(sender)) { sendResponse({ ok: false, error: 'not allowed' }); return false; }
+  const type = msg && msg.type;
+  if (type === 'CLICKGUIDE_HELLO') {
+    sendResponse({ ok: true, v: 1, version: chrome.runtime.getManifest().version });
+    return false;
+  }
+  if (type !== 'CLICKGUIDE_INBOX_ADD') { sendResponse({ ok: false, error: 'unknown message' }); return false; }
+  receiveShot(msg).then(sendResponse, (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+  return true;   // 비동기 응답
+});
+
 /* ------------------------------------------------------------------ */
 /* 탭 추적                                                              */
 /* ------------------------------------------------------------------ */
@@ -1529,7 +1871,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   await setPlay(null);
   stopPlayWatch();
   await unregisterPlayer();
-  try { await chrome.action.setBadgeText({ text: '' }); } catch (_) { /* noop */ }
+  await paintBadge({ ...EMPTY_STATE });   // 받은 화면이 남아 있으면 그 수
 });
 
 chrome.runtime.onStartup.addListener(async () => {
@@ -1540,6 +1882,7 @@ chrome.runtime.onStartup.addListener(async () => {
   await setPlay(null);
   stopPlayWatch();
   await unregisterPlayer();
+  await paintBadge({ ...EMPTY_STATE });
 });
 
 // 예전 버전이 storage.local 에 둔 AI API 키를 비밀 보관소(확장 출처의 IndexedDB)로 옮긴다. 옮길 것이 없으면 아무것도 하지 않는다.

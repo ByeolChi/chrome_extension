@@ -13,7 +13,7 @@
 
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('ssoda', 'click-guide', 'cleanshot-picker', 'jira-weekly-report')]
+  [ValidateSet('ssoda', 'click-guide', 'cleanshot-picker', 'jira-weekly-report', 'test-value-filler')]
   [string]$Extension,
   [ValidateSet('none', 'patch', 'minor', 'major')]
   [string]$Bump = 'none',
@@ -32,8 +32,9 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $includes = @{
   'ssoda'              = @('manifest.json', 'app.html', 'background.js', 'css', 'icons', 'js', 'native-host', 'README.md', 'EDGE.md')
   'click-guide'        = @('manifest.json', '_locales', 'icons', 'src', 'README.md', 'LICENSE')
-  'cleanshot-picker'   = @('manifest.json', 'background.js', 'picker.js', 'settings.js', 'recipes.js', 'options.html', 'options.js', 'shared', 'icons', 'README.md')
+  'cleanshot-picker'   = @('manifest.json', 'background.js', 'picker.js', 'settings.js', 'recipes.js', 'clickguide.js', 'options.html', 'options.js', 'shared', 'icons', 'README.md')
   'jira-weekly-report' = @('manifest.json', 'popup.html', 'popup.js', 'options.html', 'options.js', 'ui.css', 'src', 'icons', 'README.md')
+  'test-value-filler'  = @('manifest.json', 'background.js', 'core', 'content', 'popup', 'options', 'icons', 'README.md')
 }
 $include = $includes[$Extension]
 

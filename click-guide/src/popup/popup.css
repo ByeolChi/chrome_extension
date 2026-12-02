@@ -50,3 +50,14 @@ footer { display: flex; align-items: center; padding: 0 2px; }
   border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
   color: var(--text);
 }
+/* 기존 가이드에 이어서 녹화 */
+.cont-box { margin-top: 11px; padding-top: 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+.cont-box label { font-size: 12px; }
+.cont-row { display: flex; gap: 6px; }
+.cont-row select { flex: 1; min-width: 0; padding: 5px 6px; font-size: 12px; }
+.cont-row button { flex: none; }
+/* 받은 화면 */
+.inbox-line { display: flex; align-items: center; gap: 8px; margin: 0; padding: 9px 12px; border-radius: var(--radius); font-size: 12px;
+  background: color-mix(in srgb, #2f6fec 10%, var(--bg-raised)); border: 1px solid color-mix(in srgb, #2f6fec 30%, transparent); }
+.inbox-line[hidden] { display: none; }
+.inbox-line span { flex: 1; }

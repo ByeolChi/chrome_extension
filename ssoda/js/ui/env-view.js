@@ -4,7 +4,7 @@ import { KVTable } from './kvtable.js';
 import { icon } from './icons.js';
 import { openMenu, confirmDialog, toast } from './overlay.js';
 import { app, SSH_SECRET_TTL_MS } from '../app.js';
-import { normalizeSsh, sshKeyPathProblem } from '../model.js';
+import { normalizeSsh, sshKeyPathProblem, sshJumpProblem } from '../model.js';
 
 export class EnvironmentView {
   constructor(tab) {
@@ -247,10 +247,27 @@ export class EnvironmentView {
       clear(status);
       status.append(...children.filter((c) => c != null));
     };
+    // 중계 서버(점프 호스트) 칸 (켜면 주소·포트·사용자·로그인 방식·구형 서버 호환)
+    const jump = this.sshJumpSection(env, s, changed, { helperBtn, HELPER_CODES });
     const failed = (e) => {
       const helper = HELPER_CODES.includes(e.code);
-      const legacyBtn = e.code === 'SSH_LEGACY' && !s.legacy
-        ? h('button.btn.btn-sm', { type: 'button', onclick: () => { s.legacy = true; changed(); legacy.checked = true; testBtn.click(); } }, '구형 서버 호환 켜고 다시 테스트')
+      // 구형 서버 호환은 그 오류가 난 서버(중계 서버 또는 대상 서버)의 것을 켠다
+      const jumpHop = e.hop === 'jump' && s.jump.enabled;
+      const legacyBtn = e.code === 'SSH_LEGACY' && !(jumpHop ? s.jump.legacy : s.legacy)
+        ? h('button.btn.btn-sm', {
+          type: 'button',
+          onclick: () => {
+            if (jumpHop) {
+              s.jump.legacy = true;
+              if (jump.legacyCb) jump.legacyCb.checked = true;
+            } else {
+              s.legacy = true;
+              legacy.checked = true;
+            }
+            changed();
+            testBtn.click();
+          },
+        }, jumpHop ? '중계 서버의 구형 서버 호환 켜고 다시 테스트' : '구형 서버 호환 켜고 다시 테스트')
         : null;
       const kbdBtn = e.code === 'SSH_KBDINT_REQUIRED' && !s.kbdInteractive
         ? h('button.btn.btn-sm', {
@@ -281,6 +298,7 @@ export class EnvironmentView {
         if (!r) setStatus('', '');
         else if (r.ok) {
           setStatus('ok', icon('check', 13), `연결 성공 (${(r.connectMs / 1000).toFixed(1)}초)`,
+            r.jumpFingerprint ? h('div.ssh-fp', '중계 서버 지문: ' + r.jumpFingerprint.split(/\r?\n/)[0]) : null,
             r.fingerprint ? h('div.ssh-fp', '서버 지문: ' + r.fingerprint.split(/\r?\n/)[0]) : null);
         } else failed(r);
       } catch (e) {
@@ -292,9 +310,10 @@ export class EnvironmentView {
     const forgetBtn = h('button.btn.btn-sm.btn-ghost', { type: 'button', title: '서버를 재설치해 호스트 키가 바뀐 경우에 사용' }, icon('refresh', 13), '호스트 키 초기화');
     forgetBtn.addEventListener('click', async () => {
       if (!s.host) return toast('서버 주소를 먼저 입력하세요.', 'error');
+      const via = s.jump.enabled && s.jump.host ? ` 와 중계 서버 ${s.jump.host}:${s.jump.port}` : '';
       const ok = await confirmDialog({
         title: '호스트 키 초기화',
-        message: `${s.host}:${s.port} 의 저장된 호스트 키를 지웁니다. 다음 접속 때 서버 지문을 다시 확인합니다. 서버 키가 바뀐 이유를 알고 있을 때만 진행하세요.`,
+        message: `${s.host}:${s.port}${via} 의 저장된 호스트 키를 지웁니다. 다음 접속 때 서버 지문을 다시 확인합니다. 서버 키가 바뀐 이유를 알고 있을 때만 진행하세요.`,
         okText: '초기화',
         danger: true,
       });
@@ -325,6 +344,7 @@ export class EnvironmentView {
         h('span.muted', '서버가 비밀번호 대신, 또는 비밀번호 다음에 묻는 질문(OTP 인증번호 등)에 답해야 할 때만 켜세요. 서버가 보낸 글을 그대로 받으므로 회사가 관리하는 서버에서만 켜세요.')),
       h('label.check.ssh-legacy', legacy, h('span', '구형 서버 호환 (ssh-rsa)'),
         h('span.muted', '오래된 서버가 "no matching host key type found" 로 접속을 거부할 때만 켜세요. SHA-1 기반이라 보안이 약합니다.')),
+      jump.el,
       h('div.ssh-actions', testBtn, forgetBtn),
       status,
       h('div.ssh-help', icon('info', 13),
@@ -332,6 +352,118 @@ export class EnvironmentView {
           h('code', '{{baseUrl}}/api/...'), ' 처럼 쓰세요. 예) ', h('code', 'baseUrl = http://10.0.0.5:8080'), ' · 서버 자신은 ', h('code', 'http://localhost:8080'))),
     ].filter(Boolean));
     return sec;
+  }
+
+  /**
+   * 중계 서버(점프 호스트) 칸: 이 PC 에서 바로 닿지 않는 서버에 이 서버를 거쳐 접속한다 (ssh -J 와 같음).
+   * 비밀번호·키 암호는 대상 서버처럼 메모리에만, 서버 질문 받기·비밀번호 기억하지 않기는 환경 설정을 함께 쓴다.
+   * → { el, legacyCb }
+   */
+  sshJumpSection(env, s, changed, { helperBtn, HELPER_CODES }) {
+    const j = s.jump;
+    const on = h('input.cb', { type: 'checkbox', checked: !!j.enabled, 'aria-label': '중계 서버 거치기' });
+    on.addEventListener('change', () => {
+      j.enabled = on.checked;
+      changed();
+      this.build();
+    });
+    const head = h('label.check.ssh-legacy.ssh-jump-on', on, h('span', '중계 서버(점프 호스트) 거치기'),
+      h('span.muted', '이 PC 에서 바로 닿지 않는 서버에 중계 서버를 거쳐 접속합니다 (ssh -J 와 같음). 메뉴로 서버를 고르는 접근 제어 게이트웨이는 지원하지 않습니다.'));
+    if (!j.enabled) return { el: head, legacyCb: null };
+
+    const field = (label, input, cls = '') => h('label.field.ssh-field' + cls, h('span.field-label', label), input);
+    const problem = h('div.ssh-keyhint.ssh-jump-problem');
+    const showProblem = () => {
+      const p = j.host || j.user || j.keyPath ? sshJumpProblem(s) : '';
+      problem.className = 'ssh-keyhint ssh-jump-problem' + (p ? ' bad' : '');
+      problem.textContent = p;
+    };
+    const text = (key, placeholder, attrs = {}) => {
+      const el = h('input.input', { value: String(j[key] ?? ''), placeholder, spellcheck: 'false', autocomplete: 'off', ...attrs });
+      el.addEventListener('input', () => {
+        j[key] = key === 'port' ? parseInt(el.value, 10) || 22 : el.value.trim();
+        changed();
+        showProblem();
+      });
+      return el;
+    };
+    const authRow = h('div.ssh-auth', h('span.field-label', '중계 서버 로그인'),
+      ...[['password', '비밀번호'], ['key', '키 파일']].map(([value, label]) => {
+        const r = h('input', { type: 'radio', name: 'ssh-jauth-' + env.id, value, checked: j.auth === value });
+        r.addEventListener('change', () => {
+          if (!r.checked) return;
+          j.auth = value;
+          changed();
+          this.build();
+        });
+        return h('label.check', r, h('span', label));
+      }));
+
+    let secret;
+    let keyStatus = null;
+    if (j.auth === 'key') {
+      const keyInput = text('keyPath', '예) C:\\Users\\hong\\.ssh\\id_ed25519');
+      keyStatus = h('div.ssh-status');
+      const setKeyStatus = (cls, ...children) => {
+        keyStatus.className = 'ssh-status ' + cls;
+        clear(keyStatus);
+        keyStatus.append(...children.filter((c) => c != null));
+      };
+      const keyBtn = h('button.btn.btn-sm', { type: 'button' }, icon('check', 13), '키 확인');
+      keyBtn.addEventListener('click', async () => {
+        keyBtn.disabled = true;
+        setKeyStatus('checking', '확인 중…');
+        try {
+          const r = await app.sshKeyInfoFor(env, 'jump');
+          if (r.ok) {
+            setKeyStatus('ok', icon('check', 13), r.encrypted ? '암호가 걸린 키입니다. 보낼 때 키 암호를 묻습니다 (저장하지 않음).' : '암호가 없는 키입니다.',
+              r.fingerprint ? h('div.ssh-fp', '공개 키 지문: ' + r.fingerprint) : null,
+              h('div.muted', '중계 서버의 ~/.ssh/authorized_keys 에 이 키의 공개 키가 등록되어 있어야 합니다.'));
+          } else {
+            setKeyStatus('bad', icon('alert', 13), r.message, r.hint ? h('div.muted', r.hint) : null,
+              HELPER_CODES.includes(r.code) ? h('div', helperBtn()) : null);
+          }
+        } finally {
+          keyBtn.disabled = false;
+        }
+      });
+      secret = field('키 파일', h('div.ssh-pw', keyInput, keyBtn), '.ssh-keyfield');
+    } else {
+      // 비밀번호는 저장하지 않는다 (대상 서버와 같이 이 탭의 메모리에만)
+      const pw = h('input.input', {
+        type: 'password',
+        value: s.rememberPassword ? (app.sshSecret(env) || {}).jumpPassword || '' : '',
+        placeholder: s.rememberPassword ? '저장되지 않음 · 보낼 때 물어봄' : '기억하지 않음 · 요청마다 물어봄',
+        autocomplete: 'new-password',
+        disabled: !s.rememberPassword,
+        'aria-label': '중계 서버 비밀번호',
+      });
+      pw.addEventListener('input', () => {
+        if (pw.value) app.rememberSshSecret(env, { jumpPassword: pw.value });
+        else app.forgetSshSecret(env.id, 'jump');
+      });
+      secret = field('비밀번호', h('div.ssh-pw', pw));
+    }
+    const legacyCb = h('input.cb', { type: 'checkbox', checked: !!j.legacy });
+    legacyCb.addEventListener('change', () => {
+      j.legacy = legacyCb.checked;
+      changed();
+    });
+    showProblem();
+    const el = h('div.ssh-jump',
+      head,
+      h('div.ssh-grid',
+        field('중계 서버 주소', text('host', '예) bastion.corp.local')),
+        field('포트', text('port', '22', { inputmode: 'numeric' }), '.ssh-port'),
+        field('사용자', text('user', '예) hong')),
+        secret),
+      authRow,
+      problem,
+      keyStatus,
+      h('label.check.ssh-legacy', legacyCb, h('span', '구형 서버 호환 (ssh-rsa)'),
+        h('span.muted', '오래된 중계 서버가 "no matching host key type found" 로 접속을 거부할 때만 켜세요.')),
+      h('div.muted.ssh-jump-note', '처음 접속하면 중계 서버와 대상 서버의 지문을 차례로 확인합니다. 대상 서버의 지문은 중계 서버에 로그인해 받아 오므로 중계 서버 비밀번호(·OTP)를 한 번 더 넣을 수 있습니다.'));
+    return { el, legacyCb };
   }
 
   refresh() {

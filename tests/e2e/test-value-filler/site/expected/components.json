@@ -1,0 +1,10 @@
+{
+  "cid": "username",
+  "name": "fullName",
+  "email": "email",
+  "phone": "mobile",
+  "password": "password",
+  "password2": "passwordConfirm",
+  "otp": "unknown",
+  "f9": "company"
+}

@@ -12,6 +12,8 @@ import { createZip } from '../lib/zip.js';
 import { buildGuideFile, readBackup, applyGuideFile } from '../common/backup.js';
 import { downloadBlob, slugify, formatDate, bytes } from '../common/util.js';
 import { StepCanvas, TOOLS, applyVisual } from './step-canvas.js';
+import { canRerecord } from '../common/continue.js';
+import { INBOX_KEY, inboxStep, inboxStepTitle } from '../common/inbox.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -25,7 +27,10 @@ const S = {
   canvases: new Map(),  // stepId -> StepCanvas
   drawingId: null,      // 그리기 중인 단계
   dragId: null,         // 끌어서 옮기는 단계
-  saveTimers: new Map()
+  saveTimers: new Map(),
+  rec: null,            // 녹화 상태 (이 가이드를 녹화하는 동안은 읽기 전용)
+  inbox: [],            // 받은 화면 (CleanShot Picker 에서 보낸 캡처)
+  recheck: new Set()    // 다시 녹화해 화면이 바뀐 단계: 전에 가린 곳을 옮기지 않았으니 확인하라고 알린다
 };
 
 /* ------------------------------------------------------------------ */
@@ -103,7 +108,7 @@ function updateHistoryButtons() {
 }
 
 async function undo() {
-  if (H.busy || !H.done.length) return;
+  if (H.busy || !H.done.length || isLocked()) return;
   const e = H.done.pop();
   H.busy = true;
   try {
@@ -119,7 +124,7 @@ async function undo() {
 }
 
 async function redo() {
-  if (H.busy || !H.undone.length) return;
+  if (H.busy || !H.undone.length || isLocked()) return;
   const e = H.undone.pop();
   H.busy = true;
   try {
@@ -171,6 +176,7 @@ async function openSession(id) {
   H.undone.length = 0;
   updateHistoryButtons();
   S.drawingId = null;
+  S.recheck.clear();
   S.session = await db.getSession(id);
   S.steps = await db.getSteps(id);
   if (!S.session) { $('#empty').hidden = false; $('#doc').hidden = true; return; }
@@ -194,6 +200,9 @@ async function openSession(id) {
     await db.updateSession(id, { mergeNoticeShown: true });
     S.session.mergeNoticeShown = true;
   }
+  await noticeContinued();
+  applyRecState(S.rec);
+  renderInboxAt();
 }
 
 async function renderSteps() {
@@ -228,6 +237,12 @@ async function renderSteps() {
       warn.className = 'stale-chip';
       warn.textContent = `촬영이 ${(step.lateMs / 1000).toFixed(1)}초 늦어 클릭 시점과 화면이 다를 수 있습니다`;
       warn.title = '빠르게 연속 클릭하면 브라우저의 캡처 제한(초당 2회) 때문에 촬영이 밀립니다.';
+      $('.s-meta', node).before(warn);
+    }
+    if (S.recheck.has(step.id)) {
+      const warn = document.createElement('span');
+      warn.className = 'stale-chip recheck-chip';
+      warn.textContent = '다시 녹화한 화면입니다 — 전에 이 단계에서 가린 곳·그린 것은 옮기지 않았으니 새 화면을 확인해 주세요';
       $('.s-meta', node).before(warn);
     }
     list.append(node);
@@ -360,6 +375,7 @@ async function saveOrder() {
 async function refreshAll() {
   await renderSteps();
   updateStats();
+  renderInboxAt();
 }
 
 // 단계 기록과 스크린샷을 그대로 떠 둔다 (지운 것을 되살리기 위해)
@@ -668,12 +684,23 @@ document.addEventListener('click', async (e) => {
     dd.hidden = !open;
     const i = S.steps.indexOf(step);
     $('[data-act="merge-up"]', dd).disabled = i <= 0;
+    const busy = !!(S.rec && S.rec.recording);
+    const after = $('[data-act="continue-after"]', dd);
+    after.disabled = busy;
+    after.title = busy ? '녹화하는 중에는 시작할 수 없습니다' : '이 단계 바로 뒤에 새 단계를 녹화해 끼워 넣습니다 (이 단계의 화면에서 시작)';
+    const rr = $('[data-act="rerecord"]', dd);
+    rr.disabled = busy || !canRerecord(step);
+    rr.title = !canRerecord(step) ? '메모·받은 화면 단계는 다시 녹화할 동작이 없습니다'
+      : busy ? '녹화하는 중에는 시작할 수 없습니다'
+      : '이 단계의 동작을 다시 녹화해 이 자리를 바꿉니다. 같은 종류의 동작을 하면 녹화가 저절로 끝납니다';
     return;
   }
   if (btn.dataset.act && step) {
     btn.closest('.step-dropdown').hidden = true;
     const act = btn.dataset.act;
     if (act === 'note-below') return insertNote(S.steps.indexOf(step) + 1);
+    if (act === 'continue-after') return startContinue({ mode: 'insert', at: S.steps.indexOf(step) + 1 });
+    if (act === 'rerecord') return startContinue({ mode: 'replace', stepId: step.id });
     if (act === 'merge-up') return mergeUp(step);
     if (act === 'split') return splitStep(step);
     if (act === 'reset') return resetText(step, li);
@@ -1045,5 +1072,351 @@ function printHtml(html) {
   });
 }
 
-window.addEventListener('beforeunload', dropCanvases);
-boot().catch((e) => toast('불러오기 실패: ' + e.message, true, 6000));
+/* ------------------------------------------------------------------ */
+/* 이어서 녹화                                                           */
+/* 녹화는 서비스 워커가 한다. 녹화하는 동안 그 가이드는 읽기 전용이고, 끝나면 서비스 워커가 GUIDE_RECORDED 로 알린다.  */
+/* 그때 이 편집기가 새로 읽고(되돌리기 목록은 비워짐), 가이드에 남은 알림(continued·replaced)을 한 번 보여 준다.      */
+/* ------------------------------------------------------------------ */
+
+async function send(msg) {
+  try { return await chrome.runtime.sendMessage(msg); } catch (_) { return null; }
+}
+
+/* [이어서 녹화]를 누른 뒤 녹화가 시작될 때까지(녹화할 화면을 여는 데 최대 15초) 잠근다.
+ * 녹화를 끝낼 때 누른 때의 단계 수 뒤의 단계를 새로 녹화한 단계로 보므로, 그 사이에 넣은 메모·받은 화면이 지워지거나 옮겨지지 않게 */
+let contPending = false;
+
+function isLocked() {
+  return contPending || !!(S.rec && S.rec.recording && S.session && S.rec.sessionId === S.session.id);
+}
+
+/* 녹화 상태를 반영한다: 이 가이드를 녹화하는 중이면 안내 띠 + 읽기 전용(inert), 다른 가이드를 녹화하는 중이면 시작 단추만 끈다 */
+function applyRecState(st) {
+  S.rec = st || null;
+  const locked = isLocked();
+  const busy = !!(st && st.recording);
+  document.body.classList.toggle('rec-locked', locked);
+  $('#doc').inert = locked;
+  $('#inbox').inert = locked;
+  for (const b of $$('.topbar button')) if (b.id !== 'btn-options') b.inert = locked;
+  $('#btn-continue').disabled = busy;
+  $('#rec-banner').hidden = !locked;
+  if (!locked) return;
+  if (S.drawingId) setDrawing(null);
+  const c = (st && st.cont) || null;
+  $('#rec-text').textContent = contPending && !(st && st.recording) ? '녹화를 준비하는 중입니다 — 녹화할 화면이 열리면 시작합니다.'
+    : c && c.mode === 'replace'
+    ? `‘${c.replaceTitle || '이 단계'}’ 단계를 다시 녹화하는 중입니다 — 녹화 탭에서 그 동작을 하면 이 단계를 바꾸고 여기로 돌아옵니다.`
+    : c ? '이 가이드에 이어서 녹화하는 중입니다 — 녹화 탭에서 동작한 뒤 녹화 바의 [완료]를 누르면 여기에 들어갑니다.'
+        : '이 가이드를 녹화하는 중입니다.';
+}
+
+async function startContinue(opts) {
+  if (!S.session || isLocked()) return;
+  contPending = true;
+  applyRecState(S.rec);   // 잠그고 그리던 것도 끝낸다
+  let r = null;
+  try {
+    await flushSaves();   // 방금 고친 제목·설명을 먼저 저장한다 (다시 녹화는 고친 글을 남긴다)
+    r = await send({ type: 'CONTINUE', sessionId: S.session.id, ...opts });
+  } finally {
+    contPending = false;
+    applyRecState(S.rec);
+  }
+  if (!r || !r.ok) toast('이어서 녹화를 시작하지 못했습니다: ' + ((r && r.error) || '확장과 연결하지 못했습니다.'), true, 6000);
+}
+
+/* 새로 들어온 단계를 잠깐 표시하고 첫 단계로 옮겨 간다 */
+function markFresh(ids) {
+  const nodes = ids.map((id) => document.querySelector(`li.step[data-id="${CSS.escape(id)}"]`)).filter(Boolean);
+  if (!nodes.length) return;
+  nodes.forEach((li) => li.classList.add('fresh'));
+  nodes[0].scrollIntoView({ block: 'center' });
+  setTimeout(() => nodes.forEach((li) => li.classList.remove('fresh')), 4000);
+}
+
+/* 이어서 녹화를 끝낸 뒤 처음 열 때: 알림 한 번 + 되돌리기.
+ * 다시 녹화로 바꾼 옛 단계(session.replaced)는 스크린샷을 메모리로 옮겨 되돌리기에 두고 저장소에서는 지운다 */
+async function noticeContinued() {
+  const ses = S.session;
+  const c = ses && ses.continued;
+  const rep = ses && ses.replaced;
+  if (!c && !rep) return;
+  let oldSnap = null;
+  if (rep && rep.step) oldSnap = { step: clone(rep.step), blob: rep.step.shotId ? await db.getShot(rep.step.shotId) : null };
+  await db.updateSession(ses.id, { continued: null, replaced: null });
+  ses.continued = null;
+  ses.replaced = null;
+  if (oldSnap && oldSnap.step.shotId && !S.steps.some((s) => s.shotId === oldSnap.step.shotId)) await db.deleteShot(oldSnap.step.shotId);
+  if (!c) return;
+
+  if (c.mode === 'replace') {
+    const cur = oldSnap && S.steps.find((s) => s.id === rep.newId);
+    if (c.missed || !cur) {
+      toast('다시 녹화하지 않았습니다 — 그 단계와 같은 종류의 동작이 녹화되지 않아 원래 단계를 그대로 두었습니다.', true, 7000);
+      return;
+    }
+    const oldId = oldSnap.step.id;
+    const newId = cur.id;
+    let newSnap = await snapshot(cur);
+    const swap = async (outId, inSnap) => {
+      const i = S.steps.findIndex((s) => s.id === outId);
+      if (i < 0) throw new Error('단계를 찾지 못했습니다.');
+      await removeStep(outId);   // 스크린샷도 지운다 — 되살릴 쪽은 inSnap 이 스크린샷을 들고 있다
+      await restoreSnapshot(inSnap, i);
+      await saveOrder();
+      await refreshAll();
+    };
+    record({
+      label: '단계 다시 녹화',
+      undo: async () => { const x = S.steps.find((s) => s.id === newId); if (x) newSnap = await snapshot(x); await swap(newId, oldSnap); },
+      redo: async () => { const x = S.steps.find((s) => s.id === oldId); if (x) oldSnap = await snapshot(x); await swap(oldId, newSnap); }
+    });
+    const o = oldSnap.step;
+    const lost = (Array.isArray(o.redactions) ? o.redactions.length : 0) + (Array.isArray(o.annotations) ? o.annotations.length : 0);
+    if (lost) { S.recheck.add(newId); await renderSteps(); }
+    markFresh([newId]);
+    toast(`‘${cur.title || '단계'}’ 단계를 다시 녹화한 화면으로 바꿨습니다.`
+      + (lost ? ' 전에 이 단계에서 가린 곳·그린 것은 새 화면에 옮기지 않았으니 확인해 주세요.' : ''), !!lost, lost ? 9000 : 6000, { label: '되돌리기', fn: undo });
+    return;
+  }
+
+  const added = S.steps.filter((s) => (c.ids || []).includes(s.id));
+  if (!added.length) { toast('새로 녹화한 단계가 없습니다.', false, 4000); return; }
+  const snaps = [];
+  for (const s of added) snaps.push({ snap: await snapshot(s), index: S.steps.indexOf(s) });
+  record({
+    label: '이어서 녹화',
+    undo: async () => {
+      for (const x of snaps) {
+        const cur = S.steps.find((s) => s.id === x.snap.step.id);
+        if (cur) { x.snap = await snapshot(cur); x.index = S.steps.indexOf(cur); }
+      }
+      for (const x of snaps) await removeStep(x.snap.step.id);
+      await saveOrder();
+      await refreshAll();
+    },
+    redo: async () => {
+      for (const x of [...snaps].sort((a, b) => a.index - b.index)) await restoreSnapshot(x.snap, x.index);
+      await saveOrder();
+      await refreshAll();
+    }
+  });
+  markFresh(added.map((s) => s.id));
+  toast(`새로 녹화한 단계 ${added.length}개를 넣었습니다.`, false, 6000, { label: '되돌리기', fn: undo });
+}
+
+$('#btn-continue').addEventListener('click', () => startContinue({ mode: 'append' }));
+$('#rec-goto').addEventListener('click', async () => {
+  const id = S.rec && (S.rec.tabIds || [])[0];
+  if (id == null) return;
+  try {
+    const t = await chrome.tabs.update(id, { active: true });
+    if (t) await chrome.windows.update(t.windowId, { focused: true });
+  } catch (_) { toast('녹화 탭을 찾지 못했습니다.', true); }
+});
+$('#rec-cancel').addEventListener('click', async () => {
+  if (!confirm('새로 녹화한 단계를 버리고 녹화를 끝낼까요? 원래 가이드는 그대로입니다.')) return;
+  await send({ type: 'STOP', discard: true });
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg) return;
+  if (msg.type === 'STATE_CHANGED') { applyRecState(msg.state); return; }
+  if (msg.type === 'GUIDE_RECORDED') {
+    if (!S.session || msg.sessionId !== S.session.id) return;
+    // 이 가이드를 녹화했다: 새로 읽는다. 서비스 워커는 이 탭을 앞으로 가져온다 (없으면 편집기를 새로 연다)
+    chrome.tabs.getCurrent().then((t) => {
+      sendResponse({ ok: true, tabId: t ? t.id : null });
+      flushSaves().finally(() => location.reload());
+    }, () => sendResponse({ ok: false }));
+    return true;
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 받은 화면: CleanShot Picker 가 [가이드로] 보낸 캡처                     */
+/* 목록은 서비스 워커가 관리한다(storage.local 'cg_inbox'). 넣으면 화면이 붙은 메모 단계가 되고, 되돌리면 목록으로 돌아간다 */
+/* ------------------------------------------------------------------ */
+
+let inboxGen = 0;
+const inboxUrls = [];
+
+async function loadInbox() {
+  try {
+    const g = await chrome.storage.local.get(INBOX_KEY);
+    S.inbox = Array.isArray(g[INBOX_KEY]) ? g[INBOX_KEY] : [];
+  } catch (_) { S.inbox = []; }
+  await renderInbox();
+}
+
+/* 넣을 자리: 맨 끝에 · 맨 앞에 · k단계 뒤에 */
+function renderInboxAt() {
+  const sel = $('#inbox-at');
+  if (!sel) return;
+  const prev = sel.value;
+  const n = S.session ? S.steps.length : 0;
+  sel.innerHTML = '';
+  const add = (v, t) => { const o = document.createElement('option'); o.value = String(v); o.textContent = t; sel.append(o); };
+  if (S.session) {
+    add('end', '맨 끝에');   // 숫자로 두면 넣은 뒤 단계가 늘어 "n단계 뒤에"로 바뀐다
+    if (n > 0) add(0, '맨 앞에');
+    for (let k = 1; k < n; k++) add(k, `${k}단계 뒤에`);
+    if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+  sel.disabled = !S.session;
+  $('#inbox-all').disabled = !S.session;
+  for (const b of $$('#inbox .inbox-put')) b.disabled = !S.session;
+}
+
+async function renderInbox() {
+  const gen = ++inboxGen;
+  const items = S.inbox.slice();
+  const frag = document.createDocumentFragment();
+  const urls = [];
+  for (const it of items) {
+    const li = document.createElement('li');
+    li.className = 'inbox-item';
+    li.dataset.id = it.id;
+    const img = document.createElement('img');
+    img.alt = '';
+    const blob = await db.getShot(it.shotId);
+    if (gen !== inboxGen) { urls.forEach((u) => URL.revokeObjectURL(u)); return; }
+    if (blob) { const u = URL.createObjectURL(blob); urls.push(u); img.src = u; }
+    const meta = document.createElement('div');
+    meta.className = 'inbox-meta';
+    const t = document.createElement('div');
+    t.className = 'inbox-title';
+    t.textContent = inboxStepTitle(it, S.settings ? S.settings.lang : 'ko');
+    t.title = it.pageUrl || '';
+    const when = document.createElement('div');
+    when.className = 'faint';
+    when.textContent = new Date(it.at || Date.now()).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+      + (it.area ? ' · 고른 영역' : '') + (blob ? '' : ' · 화면을 찾지 못함');
+    meta.append(t, when);
+    const put = document.createElement('button');
+    put.className = 'sm inbox-put';
+    put.textContent = '넣기';
+    const drop = document.createElement('button');
+    drop.className = 'sm ghost inbox-drop';
+    drop.textContent = '버리기';
+    li.append(img, meta, put, drop);
+    frag.append(li);
+  }
+  for (const u of inboxUrls.splice(0)) URL.revokeObjectURL(u);
+  inboxUrls.push(...urls);
+  $('#inbox-list').replaceChildren(frag);
+  $('#inbox-count').textContent = String(items.length);
+  $('#inbox').hidden = !items.length;
+  renderInboxAt();
+}
+
+async function removeStepKeepShot(stepId) {
+  const s = S.steps.find((x) => x.id === stepId);
+  if (!s) return;
+  await db.deleteStep(s, { keepShot: true });   // 스크린샷은 받은 화면 목록으로 돌아간다
+  S.steps = S.steps.filter((x) => x.id !== stepId);
+}
+
+async function putInbox(ids) {
+  if (!S.session || isLocked() || !ids.length) return;
+  await flushSaves();
+  const sel = $('#inbox-at');
+  const at = sel.value === 'end' ? S.steps.length : Math.max(0, Math.min(S.steps.length, Number(sel.value) || 0));
+  const where = (sel.selectedOptions[0] && sel.selectedOptions[0].textContent) || '맨 끝에';
+  const r = await send({ type: 'INBOX_TAKE', ids });
+  const items = (r && r.ok && r.items) || [];
+  if (!items.length) { await loadInbox(); return; }
+  const sid = S.session.id;
+  const lang = S.settings.lang;
+  const steps = items.map((it, k) => inboxStep(it, { id: db.uid('stp'), sessionId: sid, index: at + k, lang }));
+  const put = async () => {
+    await db.putSteps(steps.map(clone));
+    S.steps.splice(Math.min(at, S.steps.length), 0, ...steps.map(clone));
+    await saveOrder();
+    await refreshAll();
+  };
+  await put();
+  record({
+    label: '받은 화면 넣기',
+    undo: async () => {
+      for (const s of steps) await removeStepKeepShot(s.id);
+      await saveOrder();
+      await refreshAll();
+      await send({ type: 'INBOX_RESTORE', items });
+    },
+    redo: async () => {
+      // 그 사이에 버렸거나 다른 가이드에 넣었으면 넣지 않는다 (지운 스크린샷을 가리키거나 두 가이드가 한 스크린샷을 나눠 쓰게 됨)
+      const again = await send({ type: 'INBOX_TAKE', ids: items.map((i) => i.id) });
+      const got = (again && again.ok && again.items) || [];
+      if (got.length !== items.length) {
+        if (got.length) await send({ type: 'INBOX_RESTORE', items: got });
+        await loadInbox();
+        throw new Error('그 사이에 받은 화면에서 빠졌습니다 (버렸거나 다른 가이드에 넣음).');
+      }
+      await put();
+    }
+  });
+  markFresh(steps.map((s) => s.id));
+  toast(`받은 화면 ${steps.length}장을 ${where} 넣었습니다.`, false, 6000, { label: '되돌리기', fn: undo });
+}
+
+async function dropInbox(id) {
+  const it = S.inbox.find((x) => x.id === id);
+  if (!it) return;
+  const blob = await db.getShot(it.shotId);
+  const r = await send({ type: 'INBOX_TAKE', ids: [id], dropShots: true });
+  const items = (r && r.ok && r.items) || [];
+  if (!items.length) return;
+  toast('받은 화면을 버렸습니다.', false, 6000, {
+    label: '되돌리기',
+    fn: async () => {
+      if (blob) await db.putShot(it.shotId, blob);
+      await send({ type: 'INBOX_RESTORE', items });
+    }
+  });
+}
+
+async function inboxToNewGuide() {
+  if (isLocked() || !S.inbox.length) return;
+  await flushSaves();
+  const r = await send({ type: 'INBOX_TAKE', ids: S.inbox.map((i) => i.id) });
+  const items = (r && r.ok && r.items) || [];
+  if (!items.length) return;
+  const lang = S.settings.lang;
+  const ses = await db.createSession({ name: `받은 화면 ${formatDate(Date.now())}`, startUrl: items[0].pageUrl || '', lang });
+  const steps = items.map((it, k) => inboxStep(it, { id: db.uid('stp'), sessionId: ses.id, index: k, lang }));
+  await db.putSteps(steps);
+  await db.updateSession(ses.id, { stepCount: steps.length });
+  S.sessions = await db.listSessions();
+  renderSessionSelect(S.sessions.find((s) => s.id === ses.id));
+  await openSession(ses.id);
+  toast(`받은 화면 ${steps.length}장으로 새 가이드를 만들었습니다.`, false, 5000);
+}
+
+$('#inbox').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.id === 'inbox-all') { putInbox(S.inbox.map((i) => i.id)); return; }
+  if (b.id === 'inbox-new') { inboxToNewGuide(); return; }
+  const li = b.closest('.inbox-item');
+  if (!li) return;
+  if (b.classList.contains('inbox-put')) putInbox([li.dataset.id]);
+  else if (b.classList.contains('inbox-drop')) dropInbox(li.dataset.id);
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes[INBOX_KEY]) return;
+  const v = changes[INBOX_KEY].newValue;
+  S.inbox = Array.isArray(v) ? v : [];
+  renderInbox();
+});
+
+window.addEventListener('beforeunload', () => { dropCanvases(); for (const u of inboxUrls) URL.revokeObjectURL(u); });
+boot()
+  .catch((e) => toast('불러오기 실패: ' + e.message, true, 6000))
+  .finally(async () => {
+    const r = await send({ type: 'GET_STATE' });
+    applyRecState(r && r.state);
+    await loadInbox();
+  });

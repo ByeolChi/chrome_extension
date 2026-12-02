@@ -72,8 +72,18 @@ test('py 도우미: 열어 둔 연결을 고르는 기준에 로그인 방식·�
   assert.ok(!keys.some((k) => k.includes('p') && k.endsWith('|p')), '비밀번호는 해시로만');
 });
 
-test('py 도우미: 버전 2.1.0, 알리는 기능은 kbdOptIn·key (서버 질문 중계는 아직 없음)', { skip: noPython }, () => {
+test('py 도우미: 버전 2.1.0, 알리는 기능은 kbdOptIn·key (서버 질문 중계·중계 서버는 아직 없음)', { skip: noPython }, () => {
   assert.deepEqual(py("[m['HOST_VERSION'], m['FEATURES']]"), ['2.1.0', ['kbdOptIn', 'key']]);
+});
+
+test('py 도우미: 중계 서버가 켜진 요청은 바로 접속하지 않고 거부 (꺼져 있으면 그대로)', { skip: noPython }, () => {
+  const base = { host: '10.0.0.1', port: 22, user: 'u', password: 'p' };
+  const r = py("[call('refuse_jump', c) for c in a['cs']]", { cs: [{ ...base, jump: { enabled: true, host: 'b', user: 'j' } }, { ...base, jump: { enabled: false } }, base] });
+  assert.match(r[0].error || '', /^jump server: /);
+  assert.deepEqual(r.slice(1), [{ ok: null }, { ok: null }]);
+  // 지문 가져오기도 ssh-keyscan 을 띄우기 전에 거부
+  const s = py("call('scan_host_keys', a['c'], a['w'])", { c: { ...base, jump: { enabled: true, host: 'b', user: 'j' } }, w: tmp });
+  assert.match(s.error || '', /^jump server: /);
 });
 
 test('ps1 도우미: 구문 오류 없음(파서로만 읽음), 같은 로그인 규칙과 버전 2.1.0', { skip: process.platform === 'win32' ? false : 'Windows 전용' }, () => {
@@ -89,4 +99,50 @@ test('ps1 도우미: 구문 오류 없음(파서로만 읽음), 같은 로그인
     assert.ok(src.includes(s), `ps1 에 ${s} 가 있어야 함`);
   }
   assert.ok(!src.includes("'PreferredAuthentications=keyboard-interactive,password')"), '옛 고정 옵션(키보드 인증 먼저)이 남아 있으면 안 됨');
+});
+
+// ps1 함수 본문을 파서로만 꺼낸다 (실행하지 않음) → { 이름: 본문 }
+function ps1Functions() {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '$t = $null; $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:SSODA_PS1, [ref]$t, [ref]$e); ' +
+    '$o = @{}; foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $o[$f.Name] = $f.Body.Extent.Text }; ' +
+    '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $o | ConvertTo-Json -Compress'],
+  { encoding: 'utf8', env: { ...process.env, SSODA_PS1: PS1_HOST }, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+
+test('ps1 도우미 ④: 중계 서버 — 기능 목록 jump, 직접 쓴 ProxyCommand·중계용 설정 파일, 지문은 중계를 거쳐 받기만 (파서로만 읽음)', { skip: process.platform === 'win32' ? false : 'Windows 전용' }, () => {
+  const fn = ps1Functions();
+  const src = fs.readFileSync(PS1_HOST, 'utf8');
+  assert.ok(src.includes('"features":["kbdOptIn","key","prompt","jump"]'), '기능 목록에 jump');
+  for (const name of ['Test-SshJump', 'Get-SshJumpTarget', 'Write-SshJumpConf', 'Get-SshProxyCommand', 'Get-SshScanArgs', 'New-CsHop', 'Get-CsPromptHops', 'Send-CsScanned']) {
+    assert.ok(fn[name], `${name} 함수가 있어야 함`);
+  }
+  // ProxyCommand: 따옴표로 시작(CreateProcessW 에 그대로), -F 경로도 따옴표, % 는 %%, %h %p 만 남김, 32비트 도우미의 Sysnative 는 System32 로
+  const pc = fn['Get-SshProxyCommand'];
+  assert.match(pc, /\$head = '"' \+ \$inner \+ '" -F "' \+ \$jumpConf \+ '" -l ' \+ \$jt\.User \+ ' -p ' \+ \$jt\.Port/);
+  assert.ok(pc.includes(`$head.Replace('%', '%%') + ' -W "[%h]:%p" ' + $jt.Host.Replace('%', '%%')`), pc);
+  assert.match(pc, /Sysnative/);
+  // 중계 연결도 지문을 엄격히 확인하고 같은 known_hosts 를 쓴다
+  const conf = fn['Write-SshJumpConf'];
+  for (const s of ["'StrictHostKeyChecking yes'", 'UserKnownHostsFile', "'NumberOfPasswordPrompts 1'", 'Get-SshAuthOptions $j', '$script:utf8']) assert.ok(conf.includes(s), `중계 설정 파일에 ${s}`);
+  // 중계 뒤 서버의 지문 가져오기: 받은 키는 임시 known_hosts 로만, 로그인 방법은 모두 끔
+  const scan = fn['Get-SshScanArgs'];
+  for (const s of ["'StrictHostKeyChecking=accept-new'", 'scan_known_hosts', "'BatchMode=yes'", "'PasswordAuthentication=no'", "'KbdInteractiveAuthentication=no'", "'PubkeyAuthentication=no'", "'HashKnownHosts=no'"]) {
+    assert.ok(scan.includes(s), `지문 가져오기 인자에 ${s}`);
+  }
+  assert.ok(!scan.includes('$script:knownHosts'), '지문 가져오기는 믿는 known_hosts 에 쓰지 않음');
+  // 중계 서버가 있으면 늘 중계 askpass (두 로그인에 각자의 비밀), 서버 질문은 켠 환경만 확장으로
+  const nt = fn['New-CsTunnel'];
+  assert.ok(nt.includes("$relay = [bool]$cfg.kbdInteractive -or ($null -ne $jt)"), '중계 서버면 relay');
+  assert.ok(nt.includes('Ask = [bool]$cfg.kbdInteractive'), '서버 질문은 켠 환경만');
+  assert.ok(fn['Update-CsPrompt'].includes('if ($t.Ask) { $job = Find-CsPromptJob $t'), '서버 질문을 끈 환경은 모르는 질문에 답하지 않고 멈춤');
+  // 바깥 연결은 중계 서버 로그인(OTP)을 기다릴 수 있게 ConnectTimeout 을 늘림
+  assert.ok(fn['Get-SshArgs'].includes("'ConnectTimeout=300'"));
+  // 한 번에 하나씩(옛 방식)은 중계 서버를 받지 않음
+  assert.ok(fn['Start-SshTunnel'].includes('jump server: needs the helper session'));
+  assert.ok(fn['Get-SshHostKeys'].includes('jump server: needs the helper session'));
+  // 호스트 키 초기화는 그 서버를 중계 서버로 쓰는 연결도 닫음
+  assert.ok(fn['Close-CsHostTunnels'].includes('$t.JumpTarget.Key -eq $tg.Key'));
 });

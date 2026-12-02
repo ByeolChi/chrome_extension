@@ -4,7 +4,7 @@ import { uid, clone, download, kvRow } from './util.js';
 import { countTests, responseContext, runCaptures, runAsserts } from './checks.js';
 import {
   newRequest, newRequestItem, newCollection, newFolder, newEnvironment, findInCollections, reassignIds,
-  isDescendant, requestSignature, normalizeRequest, normalizeSsh, sshKeyPathProblem,
+  isDescendant, requestSignature, normalizeRequest, normalizeSsh, sshKeyPathProblem, sshJumpProblem, jumpAsTarget,
 } from './model.js';
 import { buildScope, resolveString } from './variables.js';
 import { vault, looksSecretName, stripLiteralSecrets } from './secrets.js';
@@ -12,7 +12,7 @@ import { prepareRequest } from './prepare.js';
 import { sendRequest, getBrowserCookies, initHttpEngine } from './http.js';
 import {
   runCurl, curlOptsOf, pingHelper, testSsh, forgetSshHost, scanSshHost, trustSshHost, parseExtraArgs, versionAtLeast, SSH_HOST_VERSION,
-  SSH_LEGACY_HOST_VERSION, KNOWN_HOSTS_PATH_HOST_VERSION, SSH_FEATURES_HOST_VERSION, CurlRunError, configureHelper, sshKeyInfo,
+  SSH_LEGACY_HOST_VERSION, KNOWN_HOSTS_PATH_HOST_VERSION, SSH_FEATURES_HOST_VERSION, CurlRunError, configureHelper, sshKeyInfo, describeSshError,
 } from './curl-runner.js';
 
 // SSH 비밀번호는 저장하지 않고 이 탭의 메모리에만 둔다. 마지막으로 쓴 뒤 이 시간이 지나면 지운다.
@@ -558,14 +558,17 @@ export const app = {
         error: { message: err.message || String(err), code: err.code || 'ERROR', hint: err.hint || '' },
         timing: { total: err.elapsed },
         hops: err.capture ? err.capture.hops : [],
-        terminal: err.terminal || (engine === 'curl' ? { command, stderr: '', exitCode: null, ssh: ssh ? { label: ssh.label, host: ssh.host, port: ssh.port, user: ssh.user, failed: true, log: '' } : undefined } : null),
+        terminal: err.terminal || (engine === 'curl' ? {
+          command, stderr: '', exitCode: null,
+          ssh: ssh ? { label: ssh.label, host: ssh.host, port: ssh.port, user: ssh.user, ...(ssh.jump ? { via: `${ssh.jump.user}@${ssh.jump.host}:${ssh.jump.port}` } : {}), failed: true, log: '' } : undefined,
+        } : null),
         warnings: err.warnings || (prepared ? prepared.warnings : []),
         sentUrl: prepared ? prepared.url : tab.draft.url,
         method: prepared ? prepared.method : tab.draft.method,
         ts: Date.now(),
       };
-      // 비밀번호·키 암호가 틀렸다면 다음 전송 때 다시 묻는다
-      if (['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(err.code) && env) this.forgetSshSecret(env.id);
+      // 비밀번호·키 암호가 틀렸다면 다음 전송 때 다시 묻는다 (중계 서버 것이 틀렸으면 중계 서버 것만)
+      if (['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(err.code) && env) this.forgetSshSecret(env.id, err.hop);
     }
     return result;
   },
@@ -610,12 +613,14 @@ export const app = {
   },
 
   /* ---------------- SSH ---------------- */
-  // 기억한 비밀이 어느 접속 정보의 것인지 (서버·사용자·로그인 방식·키 파일이 바뀌면 쓰지 않음)
+  // 기억한 비밀이 어느 접속 정보의 것인지 (서버·사용자·로그인 방식·키 파일, 중계 서버가 바뀌면 쓰지 않음)
   sshSecretKey(s) {
-    return `${s.user}@${s.host}:${s.port}|${s.auth}|${s.auth === 'key' ? s.keyPath : ''}`;
+    const j = s.jump && s.jump.enabled ? s.jump : null;
+    const via = j ? `|J:${j.user}@${j.host}:${j.port}|${j.auth}|${j.auth === 'key' ? j.keyPath : ''}` : '';
+    return `${s.user}@${s.host}:${s.port}|${s.auth}|${s.auth === 'key' ? s.keyPath : ''}${via}`;
   },
 
-  // 메모리에 있는 비밀번호·키 암호 { password?, passphrase? } (서버 정보가 바뀌었거나 오래 쓰지 않았으면 버림)
+  // 메모리에 있는 비밀번호·키 암호 { password?, passphrase?, jumpPassword?, jumpPassphrase? } (서버 정보가 바뀌었거나 오래 쓰지 않았으면 버림)
   sshSecret(env) {
     const hit = this.sshSecrets.get(env.id);
     if (!hit) return null;
@@ -635,8 +640,20 @@ export const app = {
     this.sshSecrets.set(env.id, { ...prev, ...add, server: this.sshSecretKey(s), lastUsed: Date.now() });
   },
 
-  forgetSshSecret(envId) {
-    this.sshSecrets.delete(envId);
+  // hop: 'jump' 이면 중계 서버 것만, 'target' 이면 대상 서버 것만, 없으면 모두
+  forgetSshSecret(envId, hop) {
+    const hit = hop ? this.sshSecrets.get(envId) : null;
+    if (!hit) {
+      this.sshSecrets.delete(envId);
+      return;
+    }
+    if (hop === 'jump') {
+      delete hit.jumpPassword;
+      delete hit.jumpPassphrase;
+    } else {
+      delete hit.password;
+      delete hit.passphrase;
+    }
   },
 
   purgeSshSecrets() {
@@ -645,6 +662,7 @@ export const app = {
   },
 
   // SSH 접속 정보 (비밀번호·키 암호가 없으면 물어봄). 취소하거나 고쳐야 할 것이 있으면 null (안내는 알림으로)
+  // 중계 서버(점프 호스트)를 거치면 jump 에 중계 서버의 접속 정보와 비밀을 넣는다 (접속 순서대로 중계 서버 것부터 묻는다)
   async sshConfigFor(env) {
     const s = normalizeSsh(env.ssh);
     if (!s.host || !s.user) {
@@ -652,80 +670,104 @@ export const app = {
       this.openEnvironment(env.id);
       return null;
     }
+    const problem = sshJumpProblem(s) || (s.auth === 'key' ? sshKeyPathProblem(s.keyPath) : '');
+    if (problem) {
+      this.ui.toast(`"${env.name}" 환경의 ${s.auth === 'key' && !/^중계/.test(problem) ? '키 파일: ' : 'SSH 설정: '}${problem}`, 'error', 4500);
+      this.openEnvironment(env.id);
+      return null;
+    }
     const base = { host: s.host, port: s.port, user: s.user, legacy: s.legacy, auth: s.auth, keyPath: s.keyPath, kbdInteractive: s.kbdInteractive, label: env.name };
+    let jump = null;
+    if (s.jump.enabled) {
+      const js = jumpAsTarget(s);
+      const sec = await this.sshSecretFor(env, js, 'jump');
+      if (!sec) return null;
+      jump = { enabled: true, host: js.host, port: js.port, user: js.user, legacy: js.legacy, auth: js.auth, keyPath: js.keyPath, ...sec };
+    }
+    const sec = await this.sshSecretFor(env, s, 'target');
+    if (!sec) return null;
+    const out = { ...base, ...sec };
+    if (jump) out.jump = jump;
+    // 비밀번호 기억하지 않기: 그 요청이 끝나면 연결을 닫는다 (비밀번호 뒤에 OTP 를 붙여 넣는 서버. 다음 요청은 새로 묻고 새로 접속)
+    if (!s.rememberPassword && (s.auth !== 'key' || (jump && jump.auth !== 'key'))) out.keepMs = 0;
+    return out;
+  },
+
+  // 한 서버(hop: 'target' 대상 서버 · 'jump' 중계 서버)의 비밀 → { password, keyPassphrase }. 취소하거나 키 파일에 문제가 있으면 null
+  // 키 파일이면 암호가 걸린 키인지 도우미에 묻고 걸렸을 때만 키 암호를, 아니면 비밀번호를 묻는다 (기억한 값이 있으면 그대로)
+  async sshSecretFor(env, s, hop) {
+    const f = hop === 'jump' ? { pw: 'jumpPassword', pass: 'jumpPassphrase' } : { pw: 'password', pass: 'passphrase' };
     if (s.auth === 'key') {
-      const problem = sshKeyPathProblem(s.keyPath);
-      if (problem) {
-        this.ui.toast(`"${env.name}" 환경의 키 파일: ${problem}`, 'error', 4500);
-        this.openEnvironment(env.id);
-        return null;
-      }
       let hit = this.sshSecret(env);
-      if (!hit || hit.passphrase == null) {
-        // 암호가 걸린 키인지 도우미에 묻고, 걸렸을 때만 키 암호를 묻는다
-        const info = await this.sshKeyInfoFor(env);
+      if (!hit || hit[f.pass] == null) {
+        const info = await this.sshKeyInfoFor(env, hop);
         if (!info.ok) {
-          this.ui.toast(`${info.message}${info.hint ? ' ' + info.hint : ''}`, 'error', 6000);
+          this.ui.toast(`${hop === 'jump' ? '중계 서버 키 파일: ' : ''}${info.message}${info.hint ? ' ' + info.hint : ''}`, 'error', 6000);
           if (['NO_HOST', 'HOST_FORBIDDEN', 'HOST_EXITED', 'HOST_ERROR', 'NO_NATIVE', 'HOST_OUTDATED', 'TIMEOUT'].includes(info.code)) this.ui.openCurlHelper();
           else this.openEnvironment(env.id);
           return null;
         }
         let passphrase = '';
         if (info.encrypted) {
-          passphrase = await this.ui.askSshPassword(env, s, { kind: 'passphrase' });
+          passphrase = await this.ui.askSshPassword(env, s, { kind: 'passphrase', hop });
           if (passphrase == null) return null;
         }
-        this.rememberSshSecret(env, { passphrase });
+        this.rememberSshSecret(env, { [f.pass]: passphrase });
         hit = this.sshSecrets.get(env.id);
       }
       hit.lastUsed = Date.now();
-      return { ...base, password: '', keyPassphrase: hit.passphrase };
+      return { password: '', keyPassphrase: hit[f.pass] };
     }
-    // 비밀번호 기억하지 않기: 요청마다 묻고, 그 요청이 끝나면 연결을 닫는다 (비밀번호 뒤에 OTP 를 붙여 넣는 서버)
+    // 비밀번호 기억하지 않기: 요청마다 묻는다
     if (!s.rememberPassword) {
-      const password = await this.ui.askSshPassword(env, s);
+      const password = await this.ui.askSshPassword(env, s, { hop });
       if (password == null) return null;
-      return { ...base, password, keepMs: 0 };
+      return { password, keyPassphrase: '' };
     }
     let hit = this.sshSecret(env);
-    if (!hit || hit.password == null) {
-      const password = await this.ui.askSshPassword(env, s);
+    if (!hit || hit[f.pw] == null) {
+      const password = await this.ui.askSshPassword(env, s, { hop });
       if (password == null) return null;
-      this.rememberSshSecret(env, { password });
+      this.rememberSshSecret(env, { [f.pw]: password });
       hit = this.sshSecrets.get(env.id);
     }
     hit.lastUsed = Date.now();
-    return { ...base, password: hit.password };
+    return { password: hit[f.pw], keyPassphrase: '' };
   },
 
-  // 키 파일 확인 (환경 화면의 [키 확인], 보내기 전 암호 여부): 도우미가 키 파일 로그인을 지원하는지부터
-  async sshKeyInfoFor(env) {
+  // 키 파일 확인 (환경 화면의 [키 확인], 보내기 전 암호 여부): 도우미가 키 파일 로그인을 지원하는지부터. hop 'jump' 는 중계 서버의 키 파일
+  async sshKeyInfoFor(env, hop = 'target') {
     const s = normalizeSsh(env.ssh);
-    const problem = sshKeyPathProblem(s.keyPath);
+    const keyPath = hop === 'jump' ? s.jump.keyPath : s.keyPath;
+    const problem = sshKeyPathProblem(keyPath);
     if (problem) return { ok: false, code: 'SSH_KEY_FILE', message: problem, hint: '' };
     try {
       await this.ensureSshHelper({ auth: 'key' });
     } catch (e) {
       return { ok: false, code: e.code || 'HOST_ERROR', message: e.message, hint: e.hint || '' };
     }
-    return sshKeyInfo(s.keyPath);
+    return sshKeyInfo(keyPath);
   },
 
-  // 처음 접속하는 서버면 지문을 보여 주고, 사용자가 확인하면 저장한 뒤 다시 시도
+  // 처음 접속하는 서버면 지문을 보여 주고, 사용자가 확인하면 저장한 뒤 다시 시도.
+  // 중계 서버를 거치면 중계 서버 → 대상 서버 순서로 서버마다 한 번씩 (확인한 서버가 또 모르는 서버로 나오면 멈춤)
   async withHostKeyTrust(env, ssh, fn) {
-    try {
-      return await fn();
-    } catch (e) {
-      if (e.code !== 'SSH_HOSTKEY_UNKNOWN') throw e;
-      if (!(await this.confirmHostKey(env, ssh))) {
-        e.message = '서버 지문을 확인하지 않아 접속하지 않았습니다.';
-        throw e;
-      }
+    const confirmed = new Set();
+    for (;;) {
       try {
         return await fn();
-      } catch (e2) {
-        if (e2.code === 'SSH_HOSTKEY_UNKNOWN') Object.assign(e2, await this.staleHostKeyInfo());
-        throw e2;
+      } catch (e) {
+        if (e.code !== 'SSH_HOSTKEY_UNKNOWN') throw e;
+        const hop = e.hop === 'jump' ? 'jump' : 'target';
+        if (confirmed.has(hop)) {
+          Object.assign(e, await this.staleHostKeyInfo());
+          throw e;
+        }
+        if (!(await this.confirmHostKey(env, ssh, hop))) {
+          e.message = hop === 'jump' ? '중계 서버 지문을 확인하지 않아 접속하지 않았습니다.' : '서버 지문을 확인하지 않아 접속하지 않았습니다.';
+          throw e;
+        }
+        confirmed.add(hop);
       }
     }
   },
@@ -756,17 +798,33 @@ export const app = {
     }
   },
 
-  confirmHostKey(env, ssh) {
+  // hop: 'target' 대상 서버 · 'jump' 중계 서버. 중계 서버는 이 PC 에서 바로 지문을 가져오고, 중계 서버 뒤의 서버는
+  // 도우미가 중계 서버에 로그인해 받아 온다 (그 사이 중계 서버의 서버 질문은 이 차례 안에서 바로 묻는다 — uiTurn 을 다시 기다리면 멈춤)
+  confirmHostKey(env, ssh, hop = 'target') {
     return this.uiTurn(async () => {
-      const scan = await scanSshHost(ssh);
+      const jumpHop = hop === 'jump' && ssh.jump;
+      const target = jumpHop ? { host: ssh.jump.host, port: ssh.jump.port, user: ssh.jump.user, legacy: ssh.jump.legacy, label: ssh.label } : ssh;
+      const via = !jumpHop && ssh.jump ? ssh.jump : null;
+      const onPrompt = via && ssh.kbdInteractive ? ({ text }) => this.ui.askSshPrompt(env, ssh, text) : null;
+      const scan = await scanSshHost(target, { onPrompt });
       if (!scan.keys) {
-        throw new CurlRunError('서버의 호스트 키를 가져오지 못했습니다.', {
+        if (via) {
+          // 중계 서버에 로그인하지 못했거나 중계 서버가 연결을 넘겨 주지 못함: 그 까닭을 그대로
+          const info = describeSshError(scan.error, { auth: ssh.auth, kbdInteractive: !!ssh.kbdInteractive, jump: via });
+          throw new CurlRunError(info.code === 'SSH_ERROR' ? '중계 서버를 거쳐 서버의 호스트 키를 가져오지 못했습니다.' : info.message, {
+            code: info.code === 'SSH_ERROR' ? 'SSH_ERROR' : info.code,
+            hint: info.code === 'SSH_ERROR' ? scan.error || '' : info.hint,
+            ...(info.hop ? { hop: info.hop } : {}),
+          });
+        }
+        throw new CurlRunError(jumpHop ? '중계 서버의 호스트 키를 가져오지 못했습니다.' : '서버의 호스트 키를 가져오지 못했습니다.', {
           code: 'SSH_ERROR',
-          hint: scan.error || 'SSH 서버 주소와 포트를 확인하세요.',
+          hint: scan.error || (jumpHop ? '중계 서버 주소와 포트를 확인하세요.' : 'SSH 서버 주소와 포트를 확인하세요.'),
+          ...(jumpHop ? { hop: 'jump' } : {}),
         });
       }
-      if (!(await this.ui.askTrustHostKey(env, ssh, scan))) return false;
-      await trustSshHost(ssh, scan.keys);
+      if (!(await this.ui.askTrustHostKey(env, target, scan, { hop: jumpHop ? 'jump' : 'target', via }))) return false;
+      await trustSshHost(target, scan.keys);
       return true;
     });
   },
@@ -778,19 +836,26 @@ export const app = {
   },
 
   // SSH 터널을 지원하는 도우미인지 확인 (구버전 도우미는 터널 없이 바로 요청을 보내 버리므로 실행 전에 막는다)
-  // 키 파일 로그인은 도우미가 features 에 'key' 를 알려야 쓴다 (옛 도우미는 키 경로를 모르고 비밀번호로 접속해 버림)
+  // 키 파일 로그인은 도우미가 features 에 'key' 를, 중계 서버는 'jump' 를 알려야 쓴다 (옛 도우미는 모르는 칸을 버리고 바로 접속해 버림)
   async ensureSshHelper(ssh) {
-    const key = !!(ssh && ssh.auth === 'key');
-    const need = key ? SSH_FEATURES_HOST_VERSION : ssh && ssh.legacy ? SSH_LEGACY_HOST_VERSION : SSH_HOST_VERSION;
-    const enough = (st) => st.ok && versionAtLeast(st.hostVersion, need) && (!key || (st.features || []).includes('key'));
+    const jump = !!(ssh && ssh.jump && ssh.jump.enabled);
+    const key = !!(ssh && (ssh.auth === 'key' || (jump && ssh.jump.auth === 'key')));
+    const features = [...(key ? ['key'] : []), ...(jump ? ['jump'] : [])];
+    const legacy = !!(ssh && (ssh.legacy || (jump && ssh.jump.legacy)));
+    const need = features.length ? SSH_FEATURES_HOST_VERSION : legacy ? SSH_LEGACY_HOST_VERSION : SSH_HOST_VERSION;
+    const enough = (st) => st.ok && versionAtLeast(st.hostVersion, need) && features.every((f) => (st.features || []).includes(f));
     let st = await this.ui.helperStatus();
     if (!enough(st)) st = await this.ui.helperStatus({ force: true });
     if (!st.ok) throw new CurlRunError(st.message || 'cURL 실행 도우미에 연결할 수 없습니다.', { code: st.code || 'NO_HOST', hint: st.hint || 'SSH 터널은 cURL 실행 도우미가 있어야 사용할 수 있습니다.' });
     if (!enough(st)) {
-      const what = key ? '키 파일 로그인을' : ssh && ssh.legacy ? '구형 서버 호환을' : 'SSH 터널을';
+      const what = jump && !(st.features || []).includes('jump') ? '중계 서버(점프 호스트)를' : key ? '키 파일 로그인을' : legacy ? '구형 서버 호환을' : 'SSH 터널을';
+      // 중계 서버는 Windows 도우미만 (macOS·Linux 도우미는 최신이어도 아직 없음)
+      const notYet = jump && st.platform && st.platform !== 'windows' && versionAtLeast(st.hostVersion, need);
       throw new CurlRunError(`설치된 cURL 실행 도우미(v${st.hostVersion || '?'})가 ${what} 지원하지 않습니다.`, {
-        code: 'HOST_OUTDATED',
-        hint: `도우미 v${need} 이상이 필요합니다. 아래 [도우미 설치 / 확인] 버튼으로 설치 파일을 다시 받아 실행해 주세요.`,
+        code: notYet ? 'SSH_JUMP_UNSUPPORTED' : 'HOST_OUTDATED',
+        hint: notYet
+          ? '중계 서버는 지금은 Windows 도우미에서만 쓸 수 있습니다. 이 PC 에서는 중계 서버를 끄고 SSH 서버에 바로 접속하세요.'
+          : `도우미 v${need} 이상이 필요합니다. 아래 [도우미 설치 / 확인] 버튼으로 설치 파일을 다시 받아 실행해 주세요.`,
       });
     }
   },
@@ -814,19 +879,31 @@ export const app = {
     const keepMs = ssh.keepMs != null ? ssh.keepMs : this.sshKeepMs();
     const onPrompt = this.promptHandlerFor(env, ssh);
     let r = await testSsh(ssh, { keepMs, onPrompt });
-    if (!r.ok && r.code === 'SSH_HOSTKEY_UNKNOWN') {
-      if (!(await this.confirmHostKey(env, ssh))) return { ok: false, code: 'SSH_HOSTKEY_UNKNOWN', message: '서버 지문을 확인하지 않아 접속하지 않았습니다.', hint: '' };
+    // 처음 접속하는 서버: 서버마다(중계 서버 → 대상 서버) 한 번씩 지문을 확인하고 다시 시험
+    const confirmed = new Set();
+    while (!r.ok && r.code === 'SSH_HOSTKEY_UNKNOWN') {
+      const hop = r.hop === 'jump' ? 'jump' : 'target';
+      if (confirmed.has(hop)) {
+        r = { ...r, ...(await this.staleHostKeyInfo()) };
+        break;
+      }
+      if (!(await this.confirmHostKey(env, ssh, hop))) {
+        return { ok: false, code: 'SSH_HOSTKEY_UNKNOWN', message: hop === 'jump' ? '중계 서버 지문을 확인하지 않아 접속하지 않았습니다.' : '서버 지문을 확인하지 않아 접속하지 않았습니다.', hint: '' };
+      }
+      confirmed.add(hop);
       r = await testSsh(ssh, { keepMs, onPrompt });
-      if (!r.ok && r.code === 'SSH_HOSTKEY_UNKNOWN') r = { ...r, ...(await this.staleHostKeyInfo()) };
     }
-    if (!r.ok && ['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(r.code)) this.forgetSshSecret(env.id);
+    if (!r.ok && ['SSH_AUTH', 'SSH_KEY_PASSPHRASE'].includes(r.code)) this.forgetSshSecret(env.id, r.hop);
     return r;
   },
 
+  // 저장된 호스트 키를 지운다 (중계 서버를 거치는 환경은 중계 서버의 것도). 지운 줄 수
   async forgetSshHostFor(env) {
     const s = normalizeSsh(env.ssh);
     await this.ensureSshHelper();
-    return forgetSshHost({ host: s.host, port: s.port, user: s.user || 'x', password: '' });
+    let n = await forgetSshHost({ host: s.host, port: s.port, user: s.user || 'x', password: '' });
+    if (s.jump.enabled && s.jump.host) n += await forgetSshHost({ host: s.jump.host, port: s.jump.port, user: s.jump.user || 'x', password: '' });
+    return n;
   },
 
   cancel(tab) {

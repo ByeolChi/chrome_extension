@@ -102,6 +102,7 @@ export async function updateSession(id, patch) {
 
 export async function deleteSession(id) {
   const steps = await getSteps(id);
+  const ses = await getSession(id);
   const db = await openDb();
   const { t, done } = tx(db, ['sessions', 'steps', 'shots'], 'readwrite');
   t.objectStore('sessions').delete(id);
@@ -109,6 +110,9 @@ export async function deleteSession(id) {
     t.objectStore('steps').delete(s.id);
     if (s.shotId) t.objectStore('shots').delete(s.shotId);
   }
+  // 다시 녹화로 바꾸고 편집기가 아직 받아 가지 않은 옛 단계의 스크린샷 (continue.js 참고)
+  const old = ses && ses.replaced && ses.replaced.step;
+  if (old && old.shotId) t.objectStore('shots').delete(old.shotId);
   await done;
 }
 
@@ -149,11 +153,12 @@ export async function getSteps(sessionId) {
   return all.sort((a, b) => a.index - b.index);
 }
 
-export async function deleteStep(step) {
+/* keepShot: 단계만 빼고 스크린샷은 둔다 (받은 화면으로 되돌리거나, 다시 녹화로 바꾼 옛 단계를 되살릴 때 쓴다) */
+export async function deleteStep(step, { keepShot = false } = {}) {
   const db = await openDb();
   const { t, done } = tx(db, ['steps', 'shots'], 'readwrite');
   t.objectStore('steps').delete(step.id);
-  if (step.shotId) t.objectStore('shots').delete(step.shotId);
+  if (step.shotId && !keepShot) t.objectStore('shots').delete(step.shotId);
   await done;
 }
 
@@ -165,6 +170,14 @@ export async function putShot(id, blob) {
   t.objectStore('shots').put({ id, blob });
   await done;
   return id;
+}
+
+export async function deleteShot(id) {
+  if (!id) return;
+  const db = await openDb();
+  const { t, done } = tx(db, ['shots'], 'readwrite');
+  t.objectStore('shots').delete(id);
+  await done;
 }
 
 export async function getShot(id) {

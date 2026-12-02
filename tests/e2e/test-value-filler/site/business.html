@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>견본 4 — 사업자 정보</title>
+<style>
+  body { font: 14px sans-serif; margin: 16px; }
+  .row { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>사업자 정보</h1>
+<!-- 견본 화면 4 (설계서 16.1): 순수 HTML. 함정: 라벨 없이 약어 name 만 있는 칸(bizrno, cmpny_nm), 뜻을 알 수 없는 fld_23, 사전에 없는 "업태"·"종목" -->
+<form id="form" novalidate>
+  <div class="row"><label for="b-co">상호</label> <input id="b-co" name="co"></div>
+  <div class="row"><label for="b-ceo">대표자명</label> <input id="b-ceo" name="ceo"></div>
+  <div class="row"><label for="biz1">사업자등록번호</label> <input id="biz1" name="biz1" maxlength="3" size="3"> - <input name="biz2" maxlength="2" size="2"> - <input name="biz3" maxlength="5" size="5"></div>
+  <div class="row"><label for="b-mail">담당자 이메일</label> <input id="b-mail" name="mgr_email"></div>
+  <div class="row"><label for="b-tel">회사 전화</label> <input id="b-tel" name="co_tel"></div>
+  <div class="row"><label for="b-addr">사업장 주소</label> <input id="b-addr" name="biz_addr" size="40"></div>
+  <div class="row"><input name="bizrno"></div>
+  <div class="row"><input name="cmpny_nm"></div>
+  <div class="row"><input name="fld_23"></div>
+  <div class="row">대표자 생년월일 <select name="birth_y" id="birth_y"></select> 년 <select name="birth_m" id="birth_m"></select> 월 <select name="birth_d" id="birth_d"></select> 일</div>
+  <fieldset disabled><legend>법인만</legend><input name="corp_reg_no"></fieldset>
+  <div class="row"><div contenteditable="true">비밀 메모 원문</div> <input name="x_memo2"></div>
+  <div class="row"><label><input type="checkbox" name="agree_tax"> [필수] 세금계산서 발행 알림 수신 동의</label></div>
+  <div class="row"><label for="b-up">업태</label> <input id="b-up" name="biz_type"></div>
+  <div class="row"><label for="b-jm">종목</label> <input id="b-jm" name="biz_item"></div>
+</form>
+<script>
+  // 안내 항목 없이 올해·1월·1일이 처음에 골라져 있는 select
+  const add = (id, from, to, step) => { const s = document.getElementById(id); for (let i = from; step > 0 ? i <= to : i >= to; i += step) s.add(new Option(String(i), String(i))); };
+  add("birth_y", 2026, 1950, -1); add("birth_m", 1, 12, 1); add("birth_d", 1, 31, 1);
+</script>
+</body>
+</html>

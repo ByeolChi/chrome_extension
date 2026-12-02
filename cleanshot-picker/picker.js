@@ -356,6 +356,7 @@
           <button class="shot primary" title="보이는 화면 (Enter)">캡처</button>
           <button class="full" title="페이지 전체 (Shift+Enter)">전체</button>
           <button class="copy" title="보이는 화면을 클립보드에 복사 (C)">복사</button>
+          <button class="guide" title="보이는 화면을 ClickGuide 의 받은 화면으로 보냅니다. ClickGuide 편집기 위쪽에서 가이드의 단계로 넣습니다 (G)">가이드로</button>
           <button class="keep" title="찍은 뒤 닫을지, 정리한 상태를 두고 이어서 찍을지">찍고 닫기</button>
           <span class="status"></span>
           <button class="opts" title="저장 형식·크기·파일 이름·저장 위치·주소와 시각 표시">설정</button>
@@ -392,6 +393,7 @@
     shot: root.querySelector('.shot'),
     full: root.querySelector('.full'),
     copy: root.querySelector('.copy'),
+    guide: root.querySelector('.guide'),
     keep: root.querySelector('.keep'),
     opts: root.querySelector('.opts'),
     flip: root.querySelector('.flip'),
@@ -411,6 +413,7 @@
   ui.shot.addEventListener('click', () => captureViewport());
   ui.full.addEventListener('click', () => captureFullPage());
   ui.copy.addEventListener('click', () => captureViewport('', { copy: true }));
+  ui.guide.addEventListener('click', () => captureViewport('', { guide: true }));
   ui.keep.addEventListener('click', toggleKeep);
   // 설정 화면은 서비스 워커가 연다 (콘텐츠 스크립트에는 openOptionsPage 가 없다). 정리한 것은 그대로 둔다
   ui.opts.addEventListener('click', () => {
@@ -631,10 +634,12 @@
     if (!win) return;
     docs.add(doc);
 
-    doc.addEventListener('pointermove', onPointerMove, true);
-    doc.addEventListener('pointerdown', onPointerDown, true);
-    doc.addEventListener('pointerup', onPointerUp, true);
-    BLOCKED.forEach((t) => doc.addEventListener(t, onBlocked, true));
+    // 누르기·끌기·클릭은 창(window)에서 먼저 받는다. 같은 곳의 캡처 리스너는 건 순서대로 불려서, 문서(document)에 걸면
+    // 피커보다 먼저 걸린 리스너(페이지 자신, 녹화 중인 ClickGuide 등)가 피커가 막기 전에 받아 간다
+    win.addEventListener('pointermove', onPointerMove, true);
+    win.addEventListener('pointerdown', onPointerDown, true);
+    win.addEventListener('pointerup', onPointerUp, true);
+    BLOCKED.forEach((t) => win.addEventListener(t, onBlocked, true));
     doc.addEventListener('keydown', onKey, true);
     doc.addEventListener('keypress', onKeyQuiet, true);
     doc.addEventListener('keyup', onKeyUp, true);
@@ -657,16 +662,16 @@
   function detachDoc(doc) {
     docs.delete(doc);
     try {
-      doc.removeEventListener('pointermove', onPointerMove, true);
-      doc.removeEventListener('pointerdown', onPointerDown, true);
-      doc.removeEventListener('pointerup', onPointerUp, true);
-      BLOCKED.forEach((t) => doc.removeEventListener(t, onBlocked, true));
       doc.removeEventListener('keydown', onKey, true);
       doc.removeEventListener('keypress', onKeyQuiet, true);
       doc.removeEventListener('keyup', onKeyUp, true);
       doc.removeEventListener('load', onFrameLoad, true);
       const win = doc.defaultView;
       if (win) {
+        win.removeEventListener('pointermove', onPointerMove, true);
+        win.removeEventListener('pointerdown', onPointerDown, true);
+        win.removeEventListener('pointerup', onPointerUp, true);
+        BLOCKED.forEach((t) => win.removeEventListener(t, onBlocked, true));
         win.removeEventListener('scroll', reposition, true);
         win.removeEventListener('resize', reposition, true);
         win.removeEventListener('blur', onWindowBlur);
@@ -2875,6 +2880,13 @@
       return;
     }
 
+    // G: ClickGuide 로 보내기 (한글 입력 상태의 ㅎ 도 같은 자리)
+    if (e.code === 'KeyG' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      block(e);
+      captureViewport('', { guide: true });
+      return;
+    }
+
     // Q: 한 번에 정리 (한글 입력 상태의 ㅂ 도 같은 자리)
     if (e.code === 'KeyQ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
       block(e);
@@ -2936,7 +2948,8 @@
   }
 
   /* note: 저장했을 때 알릴 문구 (전체 페이지 캡처가 스크롤할 내용이 없어 이리로 넘어온 경우)
-     opts.copy: 파일로 저장하지 않고 클립보드에 복사한다 */
+     opts.copy: 파일로 저장하지 않고 클립보드에 복사한다
+     opts.guide: 파일로 저장하지 않고 ClickGuide 의 받은 화면으로 보낸다 */
   async function captureViewport(note, opts = {}) {
     if (state.busy) return;
     state.busy = true;
@@ -2979,6 +2992,7 @@
     const res = await send({
       type: 'CLEANSHOT_CAPTURE',
       copy: !!opts.copy,
+      guide: !!opts.guide,
       pageUrl: location.href,
       pageTitle: document.title,
       masks,
@@ -2994,6 +3008,7 @@
     state.busy = false;
 
     if (opts.copy) { await afterCopy(res, cropNote); return; }
+    if (opts.guide) { afterGuide(res, cropNote); return; }
     afterSave(res, (typeof note === 'string' && note ? note : '저장했습니다') + cropNote, '캡처 실패');
   }
 
@@ -3008,6 +3023,19 @@
     const err = await copyPng(res.dataUrl);
     if (!err) { finish('클립보드에 복사했습니다' + note + (res.note ? ` · ${res.note}` : '')); return; }
     toast(`클립보드에 복사하지 못했습니다 · ${err} · Enter 로 파일 저장은 됩니다`, 4200);
+  }
+
+  /* 가이드로: 서비스 워커가 가리기까지 칠한 PNG 를 ClickGuide 의 받은 화면으로 보냈다.
+     보냈으면 전체 복원 후 닫고(찍고 계속이면 그대로 둔다), 못 보냈으면 정리한 상태를 그대로 두고 까닭을 알린다 */
+  function afterGuide(res, note = '') {
+    if (!res || !res.ok) {
+      toast(`ClickGuide 로 보내지 못했습니다 · ${(res && res.error) || '알 수 없는 오류'}`, 5200);
+      return;
+    }
+    const where = res.recording
+      ? 'ClickGuide 녹화를 마친 뒤 편집기 위쪽에서 가이드에 넣으세요'
+      : 'ClickGuide 편집기 위쪽 "받은 화면"에서 가이드에 넣으세요';
+    finish(`ClickGuide 로 보냈습니다 (받은 화면 ${res.count}장)${note} · ${where}`);
   }
 
   /* data URL 을 Blob 으로 (PNG·JPEG·WebP — 형식은 data URL 머리에서) */
@@ -3450,6 +3478,7 @@
     ui.shot.disabled = on;
     ui.full.disabled = on;
     ui.copy.disabled = on;
+    ui.guide.disabled = on;
     ui.clean.disabled = on;
     ui.recipe.disabled = on;
   }

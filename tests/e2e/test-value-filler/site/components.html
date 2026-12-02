@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>견본 6 — 웹 컴포넌트 가입</title>
+<style>
+  body { font: 14px sans-serif; margin: 16px; }
+  .row { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>가입 (웹 컴포넌트)</h1>
+<!-- 견본 화면 6 (설계서 0.4, 16.1): 칸이 shadow root 안에 있는 화면.
+     x-field: 열린 shadow root 안에 label for + input / x-plain: 열린 shadow root 안에 라벨 없는 input(라벨은 바깥 문서의 앞 글자)
+     x-secret: 닫힌 shadow root 안의 비밀번호 칸 (시험이 값을 읽도록 window.__secrets 에 shadow root 를 둔다)
+     함정: shadow root 안의 인증번호 칸 -->
+<div class="row"><label for="c-id">아이디</label> <input id="c-id" name="cid"></div>
+<div class="row"><x-field label="이름" name="name"></x-field></div>
+<div class="row"><x-field label="이메일" name="email" type="email"></x-field></div>
+<div class="row"><span>휴대폰</span> <x-plain name="phone"></x-plain></div>
+<div class="row"><x-secret label="비밀번호" name="password"></x-secret></div>
+<div class="row"><x-secret label="비밀번호 확인" name="password2"></x-secret></div>
+<div class="row"><x-field label="인증번호" name="otp"></x-field></div>
+<table><tr><th>회사명</th><td><x-hint name="f9"></x-hint></td></tr></table>
+<script>
+  window.__secrets = [];
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  customElements.define('x-field', class extends HTMLElement {
+    connectedCallback() {
+      if (this.shadowRoot) return;
+      const r = this.attachShadow({ mode: 'open' });
+      r.innerHTML = `<label for="i">${esc(this.getAttribute('label'))}</label> <input id="i" name="${esc(this.getAttribute('name'))}" type="${esc(this.getAttribute('type') || 'text')}">`;
+    }
+  });
+  customElements.define('x-plain', class extends HTMLElement {
+    connectedCallback() {
+      if (this.shadowRoot) return;
+      this.attachShadow({ mode: 'open' }).innerHTML = `<input name="${esc(this.getAttribute('name'))}">`;
+    }
+  });
+  customElements.define('x-hint', class extends HTMLElement {
+    connectedCallback() {
+      if (this.shadowRoot) return;
+      this.attachShadow({ mode: 'open' }).innerHTML = `<span>예: 한빛상사</span> <input name="${esc(this.getAttribute('name'))}">`;
+    }
+  });
+  customElements.define('x-secret', class extends HTMLElement {
+    connectedCallback() {
+      if (this._root) return;
+      this._root = this.attachShadow({ mode: 'closed' });
+      this._root.innerHTML = `<label for="i">${esc(this.getAttribute('label'))}</label> <input id="i" type="password" name="${esc(this.getAttribute('name'))}">`;
+      window.__secrets.push(this._root);
+    }
+  });
+</script>
+</body>
+</html>

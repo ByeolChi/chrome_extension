@@ -39,7 +39,7 @@ function syncExt() {
   fs.rmSync(EXT, { recursive: true, force: true });
   fs.mkdirSync(path.join(EXT, 'icons'), { recursive: true });
   fs.mkdirSync(path.join(EXT, 'shared'), { recursive: true });
-  for (const f of ['picker.js', 'background.js', 'settings.js', 'recipes.js', 'options.html', 'options.js', 'shared/redact-core.js']) {
+  for (const f of ['picker.js', 'background.js', 'settings.js', 'recipes.js', 'clickguide.js', 'options.html', 'options.js', 'shared/redact-core.js']) {
     if (fs.existsSync(path.join(SRC, f))) fs.copyFileSync(path.join(SRC, f), path.join(EXT, f)); // 예전 버전(CLEANSHOT_EXT)에는 없는 파일도 있다
   }
   for (const f of fs.readdirSync(path.join(SRC, 'icons'))) fs.copyFileSync(path.join(SRC, 'icons', f), path.join(EXT, 'icons', f));
@@ -176,6 +176,7 @@ const KEYS = {
   z: { code: 'KeyZ', vk: 90, text: 'z' }, a: { code: 'KeyA', vk: 65, text: 'a' }, b: { code: 'KeyB', vk: 66, text: 'b' },
   c: { code: 'KeyC', vk: 67, text: 'c' }, 'ㅊ': { code: 'KeyC', vk: 67, text: 'ㅊ' },
   q: { code: 'KeyQ', vk: 81, text: 'q' }, 'ㅂ': { code: 'KeyQ', vk: 81, text: 'ㅂ' },
+  g: { code: 'KeyG', vk: 71, text: 'g' }, 'ㅎ': { code: 'KeyG', vk: 71, text: 'ㅎ' },
   t: { code: 'KeyT', vk: 84, text: 't' }, 'ㅅ': { code: 'KeyT', vk: 84, text: 'ㅅ' },
   ' ': { code: 'Space', vk: 32, text: ' ' }
 };
@@ -992,6 +993,27 @@ const cases = {
       await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false }, pageS).catch(() => {});
       await sleep(300);
     }
+  },
+
+  /* 가이드로 보내기 (G 키): 이 시험에는 ClickGuide 가 없다 — 까닭을 알리고 정리한 상태를 두며, 파일은 만들지 않음.
+     ClickGuide 가 있을 때 받은 화면으로 들어가는 것은 tests/e2e/click-guide/inbox.mjs */
+  async guide() {
+    const toastText = () => iso(`(() => { const h = document.getElementById('__cleanshot_host__'); return h ? chrome.dom.openOrClosedShadowRoot(h).querySelector('.toast').textContent : ''; })()`);
+    await freshPage();
+    await activate();
+    const btn = await iso(`(() => { const b = chrome.dom.openOrClosedShadowRoot(document.getElementById('__cleanshot_host__')).querySelector('button.guide'); return b ? b.textContent : ''; })()`);
+    check('툴바에 [가이드로] 단추', btn === '가이드로', btn);
+    await key('5');
+    const r = await rectMain('#fixedSecret');
+    await click(center(r).x, center(r).y);
+    const before = new Set(listFiles());
+    await key('ㅎ');   // 한글 입력 상태에서도 G 자리
+    let t = '';
+    for (let i = 0; i < 200 && !/ClickGuide 로 보내지 못했습니다/.test(t); i++) { t = await toastText(); await sleep(25); }
+    await sleep(300);
+    const stillOn = await iso(`!!(window.__cleanShot && window.__cleanShot.state.active && window.__cleanShot.state.masks.length === 1)`);
+    check('ClickGuide 가 없으면 설치·켜기를 안내하고, 정리한 상태(가리기)는 그대로 둠', /ClickGuide 로 보내지 못했습니다 · ClickGuide 가 설치돼 있지 않거나 꺼져 있습니다/.test(t) && stillOn, `${t} active+mask=${stillOn}`);
+    check('가이드로 보내기는 파일로 저장하지 않음', listFiles().filter((f) => !before.has(f)).length === 0);
   },
 
   /* 6 영역: 고른 요소·끈 영역만 저장(가리기는 칠한 채), 바깥을 어둡게 한 표시는 찍히지 않음, 되돌리기, 복사도 그 부분만 */

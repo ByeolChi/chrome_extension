@@ -1,0 +1,15 @@
+{
+  "first": "givenName",
+  "last": "familyName",
+  "mail": "email",
+  "phone": "mobile",
+  "by": "birthYear",
+  "bm": "birthMonth",
+  "bd": "birthDay",
+  "org": "company",
+  "pass": "password",
+  "pass_again": "passwordConfirm",
+  "coupon": "unknown",
+  "product_name": "unknown",
+  "login_email": "email"
+}

@@ -126,3 +126,27 @@ li.step.drop-after { box-shadow: 0 3px 0 var(--accent); }
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   border-color: color-mix(in srgb, var(--danger) 30%, transparent);
 }
+
+/* 이어서 녹화: 녹화하는 동안 그 가이드는 읽기 전용 */
+.rec-banner { display: flex; align-items: center; gap: 10px; padding: 10px 14px; margin-bottom: 14px; border-left: 3px solid #ff3b30; font-size: 13px; }
+.rec-banner[hidden] { display: none; }
+.rec-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #ff3b30; animation: rec-blink 1.2s ease-in-out infinite; }
+@keyframes rec-blink { 50% { opacity: .3; } }
+body.rec-locked #doc, body.rec-locked #inbox { opacity: .55; }
+body.rec-locked .topbar button[inert] { opacity: .45; }
+li.step.fresh { box-shadow: 0 0 0 2px var(--accent); transition: box-shadow .6s; }
+.recheck-chip { background: color-mix(in srgb, #ff3b30 14%, transparent); color: #c4271d; }
+
+/* 받은 화면 (CleanShot Picker 에서 보낸 캡처) */
+.inbox { padding: 12px 14px; margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px; border-left: 3px solid #2f6fec; }
+.inbox[hidden] { display: none; }
+.inbox-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.inbox-head .faint { font-size: 12px; }
+.inbox-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.inbox-at { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-muted); }
+.inbox-at select { width: auto; padding: 4px 6px; font-size: 13px; }
+.inbox-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow: auto; }
+.inbox-item { display: flex; align-items: center; gap: 10px; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.inbox-item img { flex: none; width: 96px; height: 60px; object-fit: cover; object-position: top left; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-sunken); }
+.inbox-meta { flex: 1; min-width: 0; font-size: 13px; }
+.inbox-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

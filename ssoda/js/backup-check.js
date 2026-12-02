@@ -115,6 +115,8 @@ export function curlSettingsSummary(data) {
       const notes = [];
       if (s.auth === 'key') notes.push(`키 파일 ${s.keyPath}`);
       if (s.kbdInteractive) notes.push('서버 질문 켬');
+      const j = s.jump;
+      if (j.enabled && j.host) notes.push(`중계 ${j.user ? j.user + '@' : ''}${j.host}:${j.port}${j.auth === 'key' ? ` (키 파일 ${j.keyPath})` : ''}`);
       return { name: e.name, server: `${s.user ? s.user + '@' : ''}${s.host}:${s.port}`, notes };
     });
   return { requests, ssh };

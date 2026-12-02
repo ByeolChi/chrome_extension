@@ -9,8 +9,11 @@ const els = {
   list: $('#recent-list'), empty: $('#recent-empty'),
   targetTab: $('#target-tab'), startError: $('#start-error'),
   openEditor: $('#open-editor'), openOptions: $('#open-options'),
-  playing: $('#playing'), playText: $('#play-text'), playStop: $('#play-stop'), playError: $('#play-error')
+  playing: $('#playing'), playText: $('#play-text'), playStop: $('#play-stop'), playError: $('#play-error'),
+  countUnit: $('#count-unit'), contBox: $('#cont-box'), contSelect: $('#cont-select'), contStart: $('#cont-start'),
+  inboxLine: $('#inbox-line'), inboxN: $('#inbox-n'), inboxOpen: $('#inbox-open')
 };
+let cancelLabel = '';
 
 function send(msg) {
   return new Promise((res) => {
@@ -20,9 +23,14 @@ function send(msg) {
 
 function render(state) {
   const rec = !!state.recording;
+  const cont = state.cont || null;
   els.idle.hidden = rec;
   els.live.hidden = !rec;
-  els.count.textContent = state.stepCount || 0;
+  // 이어서 녹화는 새로 녹화한 단계만 센다
+  els.count.textContent = Math.max(0, (state.stepCount || 0) - (cont ? cont.baseCount || 0 : 0));
+  els.countUnit.textContent = !cont ? '단계 기록됨' : cont.mode === 'replace' ? '단계 — 다시 녹화하는 중' : '단계 추가 (이어서 녹화)';
+  cancelLabel = cont ? '새로 녹화한 것 버리고 중단' : '기록 버리고 중단';
+  if (!cancelArmed) els.cancel.textContent = cancelLabel;
   els.pause.textContent = state.paused ? '재개' : '일시정지';
   els.status.innerHTML = rec
     ? `<span class="dot ${state.paused ? 'paused' : 'rec'}"></span>${state.paused ? '일시정지' : '녹화 중'}`
@@ -41,6 +49,7 @@ function relTime(ts) {
 async function renderRecent() {
   let sessions = [];
   try { sessions = await listSessions(); } catch (_) { /* noop */ }
+  renderContinue(sessions);
   const recent = sessions.slice(0, 5);
   els.empty.hidden = recent.length > 0;
   els.list.innerHTML = '';
@@ -171,16 +180,15 @@ els.toggleBar.addEventListener('click', async () => {
 
 els.stop.addEventListener('click', async () => { await send({ type: 'STOP' }); window.close(); });
 
-// '기록 버리고 중단'은 이번 녹화를 지운다. 실수로 누르지 않게 한 번 더 눌러야 실행한다.
-const CANCEL_LABEL = els.cancel.textContent;
+// '기록 버리고 중단'은 이번 녹화를 지운다(이어서 녹화는 새로 녹화한 단계만). 실수로 누르지 않게 한 번 더 눌러야 실행한다.
 let cancelArmed = null;
 els.cancel.addEventListener('click', async () => {
   if (!cancelArmed) {
-    els.cancel.textContent = '한 번 더 누르면 기록을 지웁니다';
+    els.cancel.textContent = cancelLabel === '기록 버리고 중단' ? '한 번 더 누르면 기록을 지웁니다' : '한 번 더 누르면 새 단계를 지웁니다';
     els.cancel.classList.add('danger');
     cancelArmed = setTimeout(() => {
       cancelArmed = null;
-      els.cancel.textContent = CANCEL_LABEL;
+      els.cancel.textContent = cancelLabel || '기록 버리고 중단';
       els.cancel.classList.remove('danger');
     }, 4000);
     return;
@@ -192,6 +200,37 @@ els.cancel.addEventListener('click', async () => {
   window.close();
 });
 els.openEditor.addEventListener('click', async () => { await send({ type: 'OPEN_EDITOR' }); window.close(); });
+
+/* 기존 가이드에 이어서 녹화: 지금 탭에서 고른 가이드의 맨 끝에 */
+function renderContinue(sessions) {
+  els.contSelect.innerHTML = '';
+  for (const s of sessions.slice(0, 30)) {
+    const o = document.createElement('option');
+    o.value = s.id;
+    o.textContent = `${s.name || '제목 없는 가이드'} (${s.stepCount || 0}단계)`;
+    els.contSelect.append(o);
+  }
+  els.contBox.hidden = sessions.length === 0;
+}
+els.contStart.addEventListener('click', async () => {
+  els.contStart.disabled = true;
+  els.startError.hidden = true;
+  const t = await currentTab();
+  const res = await send({ type: 'CONTINUE', sessionId: els.contSelect.value, mode: 'append', tabId: t ? t.id : null });
+  els.contStart.disabled = false;
+  if (res && res.ok) { window.close(); return; }
+  els.startError.hidden = false;
+  els.startError.textContent = (res && res.error) || '이어서 녹화를 시작하지 못했습니다.';
+});
+
+/* 받은 화면 (CleanShot Picker 에서 [가이드로] 보낸 캡처): 편집기 위쪽에서 가이드에 넣는다 */
+async function renderInboxLine() {
+  let n = 0;
+  try { const g = await chrome.storage.local.get('cg_inbox'); n = Array.isArray(g.cg_inbox) ? g.cg_inbox.length : 0; } catch (_) { /* noop */ }
+  els.inboxN.textContent = String(n);
+  els.inboxLine.hidden = n === 0;
+}
+els.inboxOpen.addEventListener('click', async () => { await send({ type: 'OPEN_EDITOR' }); window.close(); });
 els.openOptions.addEventListener('click', () => { chrome.runtime.openOptionsPage(); window.close(); });
 
 chrome.runtime.onMessage.addListener((msg) => { if (msg && msg.type === 'STATE_CHANGED') render(msg.state); });
@@ -202,5 +241,6 @@ chrome.runtime.onMessage.addListener((msg) => { if (msg && msg.type === 'STATE_C
   await showTargetTab();
   await refreshBarToggle();
   await renderPlaying();
+  await renderInboxLine();
   await renderRecent();
 })();

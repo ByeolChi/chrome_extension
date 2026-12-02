@@ -1,0 +1,20 @@
+{
+  "co": "company",
+  "ceo": "fullName",
+  "biz1": "bizNumber",
+  "biz2": "bizNumber",
+  "biz3": "bizNumber",
+  "mgr_email": "email",
+  "co_tel": "mobile",
+  "biz_addr": "address1",
+  "bizrno": "bizNumber",
+  "cmpny_nm": "company",
+  "fld_23": "unknown",
+  "biz_type": "unknown",
+  "biz_item": "unknown",
+  "x_memo2": "longText",
+  "agree_tax": "agreeRequired",
+  "birth_y": "birthYear",
+  "birth_m": "birthMonth",
+  "birth_d": "birthDay"
+}

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>테스트 값 채우기 — 옵션</title>
+<style>
+  :root { color-scheme: light dark; --text: #111827; --muted: #6b7280; --line: #e5e7eb; --accent: #1d4ed8; --bg: #ffffff; --card: #f9fafb; }
+  @media (prefers-color-scheme: dark) { :root { --text: #f3f4f6; --muted: #9ca3af; --line: #374151; --accent: #60a5fa; --bg: #111827; --card: #1f2937; } }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 system-ui, -apple-system, "Malgun Gothic", sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 24px 20px 48px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .lead { color: var(--muted); margin: 0 0 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+  .field { display: grid; gap: 4px; margin-bottom: 12px; }
+  .field:last-child { margin-bottom: 0; }
+  .hint { color: var(--muted); font-size: 12px; }
+  input[type=text], input[type=email], input[type=tel] { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); }
+  input:invalid { border-color: #dc2626; }
+  .inline { display: flex; gap: 14px; flex-wrap: wrap; }
+  button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  li:last-child { border-bottom: 0; }
+  #saved { min-height: 1.6em; color: var(--muted); }
+  kbd { font: 12px ui-monospace, monospace; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>테스트 값 채우기 — 옵션</h1>
+  <p class="lead">바꾸면 바로 저장됩니다. 채운 값과 칸 정보는 저장하지 않습니다.</p>
+
+  <section aria-labelledby="h-values">
+    <h2 id="h-values">넣는 값</h2>
+    <div class="field">
+      <label for="fixedEmail">내 테스트용 이메일</label>
+      <input type="email" id="fixedEmail" placeholder="비우면 example.com 주소를 만들어 씀" autocomplete="off">
+      <span class="hint">인증 메일을 실제로 받아야 할 때만 넣으세요. 비우면 실제로 배달되지 않는 example.com 주소를 씁니다.</span>
+    </div>
+    <div class="field">
+      <label><input type="checkbox" id="plusTagging"> +꼬리표 붙이기 (예: me+k3f@gmail.com)</label>
+      <span class="hint">같은 편지함으로 오지만 화면은 매번 다른 주소로 봅니다. +가 든 주소를 받지 않는 화면이면 끄세요.</span>
+    </div>
+    <div class="field">
+      <label for="fixedMobile">내 테스트용 휴대폰</label>
+      <input type="tel" id="fixedMobile" placeholder="비우면 010-0000-XXXX 꼴" autocomplete="off">
+      <span class="hint">인증 문자가 실제로 나가는 화면에서는 반드시 본인의 테스트용 번호를 넣으세요.</span>
+    </div>
+    <div class="field">
+      <span>휴대폰 가운데 자리</span>
+      <div class="inline">
+        <label><input type="radio" name="phoneMiddle" value="zeros"> 0000 고정</label>
+        <label><input type="radio" name="phoneMiddle" value="random"> 무작위</label>
+      </div>
+    </div>
+    <div class="field">
+      <label for="testPassword">테스트 비밀번호</label>
+      <input type="text" id="testPassword" autocomplete="off" spellcheck="false">
+      <span class="hint">화면의 규칙에 안 맞으면 특수문자를 뺀 값, 더 긴 값, 숫자와 소문자만 쓴 값을 차례로 넣어 봅니다.</span>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-hosts">
+    <h2 id="h-hosts">확인한 사이트</h2>
+    <p class="hint">처음 쓰는 사이트에서 "맞습니다, 채우기"를 누르면 여기에 남습니다. localhost 같은 개발용 주소와 내 컴퓨터의 파일은 묻지 않습니다.</p>
+    <ul id="hosts"></ul>
+    <p id="no-hosts" class="hint">아직 없습니다.</p>
+  </section>
+
+  <section aria-labelledby="h-keys">
+    <h2 id="h-keys">단축키</h2>
+    <ul id="keys"></ul>
+    <p><button type="button" id="open-shortcuts">크롬 단축키 설정 열기</button> <span class="hint">chrome://extensions/shortcuts 에서 바꿉니다.</span></p>
+  </section>
+
+  <p id="saved" role="status" aria-live="polite"></p>
+</main>
+<script src="../core/settings.js"></script>
+<script src="options.js"></script>
+</body>
+</html>

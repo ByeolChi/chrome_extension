@@ -5,6 +5,7 @@
 #           key = 공개 키만, key+otp = 공개 키 다음에 키보드 인증으로 OTP
 #   --authorized: 받을 공개 키 파일 (한 줄에 하나, ssh-keygen 의 .pub 형식)
 #   --otp: 키보드 인증에서 비밀번호 다음에 "Verification code: " 를 한 번 더 묻는다 (이때 password 방식은 받지 않음)
+#   --forward no: 포트 포워딩(direct-tcpip, ssh -W 포함)을 막는다 (AllowTcpForwarding no 인 중계 서버 흉내)
 # 첫 줄에 "READY <port>" 를 출력하고, 접속마다 "AUTH ok|fail <방식> …", "KBD-INT <질문>", "FORWARD (…)" 줄을 남긴다.
 # 127.0.0.1 에서만 받는다. 시험용이므로 실제 서버로 쓰지 말 것.
 import socket
@@ -14,7 +15,7 @@ import threading
 import paramiko
 
 port, keyfile, USER, PASSWORD = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-OPT = {'mode': 'both', 'authorized': '', 'otp': ''}
+OPT = {'mode': 'both', 'authorized': '', 'otp': '', 'forward': 'yes'}
 rest = sys.argv[5:]
 for i in range(0, len(rest) - 1, 2):
     k = rest[i].lstrip('-')
@@ -98,6 +99,9 @@ class Server(paramiko.ServerInterface):
         return paramiko.OPEN_SUCCEEDED if kind == 'session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        if OPT['forward'] == 'no':
+            print('FORWARD-DENIED', destination, flush=True)
+            return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
         print('FORWARD', destination, flush=True)
         try:
             s = socket.create_connection(destination, timeout=5)

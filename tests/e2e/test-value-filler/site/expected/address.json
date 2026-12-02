@@ -1,0 +1,12 @@
+{
+  "rcv_nm": "fullName",
+  "rcv_tel": "mobile",
+  "zipcode": "postalCode",
+  "addr1": "address1",
+  "addr2": "address2",
+  "memo": "longText",
+  "qty": "number",
+  "ord_nm": "fullName",
+  "ord_tel": "mobile",
+  "ship": "choiceSelect"
+}

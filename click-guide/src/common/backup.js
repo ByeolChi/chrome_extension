@@ -21,6 +21,14 @@ export function settingsForBackup(s) {
   return { ...s, ai };
 }
 
+/** 백업에 넣는 가이드 기록: 이어서 녹화가 남긴 임시 기록은 뺀다
+ *  replaced  — 다시 녹화로 바꾼 옛 단계 (편집기의 되돌리기용. 스크린샷이 백업에 들어가지 않는다)
+ *  continued — 편집기를 열 때 한 번 띄울 알림 */
+export function sessionForBackup(s) {
+  const { replaced, continued, ...rest } = s || {};
+  return rest;
+}
+
 const fileName = (id) => String(id).replace(/[^A-Za-z0-9_.-]/g, '_');
 
 /**
@@ -66,7 +74,7 @@ export async function buildBackup({ onProgress, sessionIds = null, includeSettin
     version: chrome.runtime.getManifest().version,
     exportedAt: new Date().toISOString(),
     scope: want ? 'guide' : 'all',
-    sessions,
+    sessions: sessions.map(sessionForBackup),
     steps,
     shots
   };
