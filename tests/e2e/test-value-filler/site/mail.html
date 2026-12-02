@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>견본 — 이메일 도메인 칸 두 가지</title>
+<style>body { font: 14px sans-serif; margin: 16px; } .row { margin: 8px 0; }</style>
+</head>
+<body>
+<!-- 리뷰에서 나온 흔한 한국 화면 두 가지 (설계서 9.6, 10.7)
+     A: 도메인 칸 이름이 email2 이고 "직접입력"을 고르면 나타남
+     B: 도메인 칸이 처음부터 있지만 "직접입력"을 고르기 전까지 읽기 전용. "선택하세요"와 "직접입력"이 둘 다 value="" -->
+<form novalidate>
+  <div class="row">이메일 A <input name="email1"> @
+    <select name="email_sel_a" id="sa"><option value="">선택하세요</option><option value="naver.com">naver.com</option><option value="direct">직접입력</option></select>
+    <input name="email2" id="a2" style="display:none"></div>
+  <div class="row">이메일 B <input name="mail_id"> @ <input name="mail_domain" id="b2" readonly>
+    <select name="mail_sel" id="sb"><option value="">선택하세요</option><option value="naver.com">naver.com</option><option value="">직접입력</option></select></div>
+</form>
+<script>
+  document.getElementById('sa').addEventListener('change', (e) => { document.getElementById('a2').style.display = e.target.value === 'direct' ? '' : 'none'; });
+  document.getElementById('sb').addEventListener('change', (e) => {
+    const s = e.target;
+    const b2 = document.getElementById('b2');
+    if (s.options[s.selectedIndex].text === '직접입력') { b2.readOnly = false; b2.value = ''; }
+    else { b2.readOnly = true; b2.value = s.value; }
+  });
+</script>
+</body>
+</html>

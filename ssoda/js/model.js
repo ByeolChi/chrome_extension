@@ -123,17 +123,38 @@ export function newEnvironment(name = '새 환경') {
 // 환경별 SSH 터널 설정. enabled 이면 이 환경에서 보내는 요청은 SSH 서버를 거쳐 curl 로 실행된다.
 // 비밀번호·키 암호는 저장하지 않는다 (app.sshSecrets 에 메모리로만 잠시 보관). 키 파일은 경로만 둔다.
 export function newSsh() {
-  return { enabled: false, host: '', port: 22, user: '', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true };
+  return { enabled: false, host: '', port: 22, user: '', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true, jump: newSshJump() };
+}
+
+// 중계 서버(점프 호스트, ssh -J 와 같음): 이 PC 에서 바로 닿지 않는 SSH 서버에 이 서버를 거쳐 접속한다.
+// 비밀번호·키 암호는 대상 서버처럼 메모리에만 두고, '서버 질문 받기'·'비밀번호 기억하지 않기' 는 환경 설정을 함께 쓴다.
+export function newSshJump() {
+  return { enabled: false, host: '', port: 22, user: '', auth: 'password', keyPath: '', legacy: false };
 }
 
 export const SSH_KEY_PATH_MAX = 1024;
+
+const sshPort = (v) => Math.min(65535, Math.max(1, parseInt(v, 10) || 22));
+
+function normalizeSshJump(j) {
+  const src = j && typeof j === 'object' ? j : {};
+  return {
+    enabled: !!src.enabled,
+    host: String(src.host || '').trim(),
+    port: sshPort(src.port),
+    user: String(src.user || '').trim(),
+    auth: src.auth === 'key' ? 'key' : 'password',
+    keyPath: String(src.keyPath || '').trim().slice(0, SSH_KEY_PATH_MAX),
+    legacy: !!src.legacy,
+  };
+}
 
 export function normalizeSsh(ssh) {
   const src = ssh && typeof ssh === 'object' ? ssh : {};
   return {
     enabled: !!src.enabled,
     host: String(src.host || '').trim(),
-    port: Math.min(65535, Math.max(1, parseInt(src.port, 10) || 22)),
+    port: sshPort(src.port),
     user: String(src.user || '').trim(),
     // 구형 서버 호환: SHA-1 기반 ssh-rsa 호스트 키 허용 (사용자가 켠 환경에서만)
     legacy: !!src.legacy,
@@ -144,7 +165,38 @@ export function normalizeSsh(ssh) {
     kbdInteractive: !!src.kbdInteractive,
     // 끄면 비밀번호를 기억하지 않고 요청마다 새로 접속해 묻는다 (비밀번호 뒤에 OTP 를 붙여 넣는 서버)
     rememberPassword: src.rememberPassword !== false,
+    jump: normalizeSshJump(src.jump),
   };
+}
+
+/**
+ * 중계 서버를 대상 서버 모양으로 (지문 가져오기·확인, 키 확인, 비밀번호 창에 쓴다).
+ * 서버 질문 받기·비밀번호 기억하지 않기는 환경 설정을 그대로 따른다.
+ */
+export function jumpAsTarget(s) {
+  const j = normalizeSshJump(s && s.jump);
+  return normalizeSsh({ ...j, kbdInteractive: !!(s && s.kbdInteractive), rememberPassword: !(s && s.rememberPassword === false), jump: null });
+}
+
+/**
+ * 중계 서버 설정 검사 (도우미도 한 번 더 검사한다). 꺼져 있으면 늘 '' (통과).
+ * 주소·사용자는 도우미가 중계 연결 명령(ProxyCommand)에 넣으므로 쓸 수 있는 글자를 좁힌다.
+ */
+export function sshJumpProblem(s) {
+  const j = s && s.jump;
+  if (!j || !j.enabled) return '';
+  if (!j.host || !j.user) return '중계 서버 주소와 사용자를 입력하세요.';
+  if (!/^\[?[A-Za-z0-9._:-]{1,253}\]?$/.test(j.host) || j.host.startsWith('-')) return '중계 서버 주소에 쓸 수 없는 글자가 있습니다 (영문·숫자·. - : 만).';
+  if (j.user.startsWith('-') || /[\s"'%]/.test(j.user)) return '중계 서버 사용자 이름에 쓸 수 없는 글자(공백 " \' %)가 있습니다.';
+  const bare = (h) => String(h || '').replace(/^\[|\]$/g, '').toLowerCase();
+  if (bare(j.host) === bare(s.host) && (parseInt(j.port, 10) || 22) === (parseInt(s.port, 10) || 22)) {
+    return '중계 서버가 대상 서버와 같습니다. 중계 서버를 끄거나 다른 서버를 입력하세요.';
+  }
+  if (j.auth === 'key') {
+    const p = sshKeyPathProblem(j.keyPath);
+    if (p) return '중계 서버 키 파일: ' + p;
+  }
+  return '';
 }
 
 /**

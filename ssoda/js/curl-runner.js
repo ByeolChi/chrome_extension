@@ -299,8 +299,78 @@ function hostError(msg) {
 
 // ssh 오류 출력(또는 도우미가 키 파일을 거부한 글) → 한국어 안내
 // auth: 그 요청의 로그인 방식('password' | 'key'), kbdInteractive: 서버 질문(키보드 인증)을 켠 환경인지
-export function describeSshError(log, { auth = 'password', kbdInteractive = false } = {}) {
+// jump: 중계 서버(점프 호스트)를 거치는 접속이면 그 설정 { host, port, user, auth, keyPath }. 이때는 어느 서버의 일인지 hop('jump' | 'target')을 붙인다
+export function describeSshError(log, { auth = 'password', kbdInteractive = false, jump = null } = {}) {
   const m = String(log || '');
+  if (!jump || !jump.host) return describeHop(m, { auth, kbdInteractive });
+  const fwd = jumpForwardProblem(m);
+  if (fwd) return { ...fwd, hop: 'jump' };
+  if (sshErrorHop(m, jump) === 'jump') return asJumpHop(describeHop(m, { auth: jump.auth === 'key' ? 'key' : 'password', kbdInteractive }));
+  return { ...describeHop(m, { auth, kbdInteractive }), hop: 'target' };
+}
+
+// 중계 서버가 다음 서버로 가는 연결(ssh -W)을 열지 못했거나, 중계 연결용 ssh 를 띄우지 못한 경우
+function jumpForwardProblem(m) {
+  if (/open failed: administratively prohibited/i.test(m)) {
+    return { code: 'SSH_JUMP_FORWARD', message: '중계 서버가 다음 서버로 가는 연결을 막고 있습니다.',
+      hint: '중계 서버의 sshd 설정(AllowTcpForwarding)이 막혀 있거나, 메뉴로 서버를 고르는 접근 제어 게이트웨이일 수 있습니다. 이런 게이트웨이는 지원하지 않으니 서버 관리자에게 문의하세요.' };
+  }
+  const failed = m.match(/open failed: connect failed: ([^\r\n]*)/i);
+  if (failed || /stdio forwarding failed/i.test(m)) {
+    const why = failed ? failed[1].trim() : '';
+    return { code: 'SSH_JUMP_CONNECT', message: '중계 서버에서 대상 서버로 연결하지 못했습니다' + (why ? ': ' + why : '.'),
+      hint: '대상 서버 주소와 포트가 중계 서버에서 닿는 주소인지 확인하세요. 중계 서버에 접속해 그 주소로 ssh 를 해 보면 알 수 있습니다.' };
+  }
+  if (/CreateProcessW failed|posix_spawnp?: /i.test(m)) {
+    return { code: 'SSH_JUMP_START', message: '중계 서버에 접속할 ssh 를 실행하지 못했습니다.',
+      hint: 'Windows 의 "OpenSSH 클라이언트" 가 설치되어 있는지 확인하고, 도우미 설치 파일을 다시 실행해 보세요.' };
+  }
+  return null;
+}
+
+// 경로 비교용: 겹친 \ 와 \ 를 / 로, 소문자로 (ssh 는 중계 설정 파일의 경로를 / 로 보여 준다)
+const pathId = (p) => String(p || '').trim().replace(/\\\\/g, '\\').replace(/\\/g, '/').toLowerCase();
+
+// 중계 서버를 거치는 접속의 오류가 중계 서버 쪽 이야기인지: 중계 연결의 ssh 와 대상 연결의 ssh 가 같은 곳에 쓰므로
+// 글에 나온 서버 이름·사용자·키 파일로 가린다. 대상 연결은 소켓이 없어 'UNKNOWN port 65535' 로 나온다.
+function sshErrorHop(m, jump) {
+  const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const host = esc(String(jump.host || '').trim().replace(/^\[|\]$/g, ''));
+  const port = parseInt(jump.port, 10) || 22;
+  const known = port === 22 ? host : `\\[${host}\\]:${port}`;
+  const pats = [
+    `host key is known for (?:${known}|${host}) and`,
+    `host key for (?:${known}|${host}) has changed`,
+    `${esc(String(jump.user || '').trim())}@${host}: Permission denied`,
+    `Could not resolve hostname ${host}:`,
+    `connect to host ${host} port ${port}:`,
+    'Unable to negotiate with (?!UNKNOWN port 65535)',
+  ];
+  if (pats.some((p) => new RegExp(p, 'i').test(m))) return 'jump';
+  if (jump.auth === 'key' && jump.keyPath) {
+    const tail = pathId(jump.keyPath).replace(/^~/, '');
+    const seen = [...m.matchAll(/Load key "([^"]+)"|Identity file (.+?) not accessible|Permissions for '([^']+)'/gi)].map((x) => pathId(x[1] || x[2] || x[3]));
+    if (tail && seen.some((p) => p.endsWith(tail))) return 'jump';
+  }
+  return 'target';
+}
+
+// 중계 서버 쪽 오류: 글 앞에 '중계 서버:' 를 붙이고, 환경 설정을 가리키는 안내는 중계 서버 칸으로
+const JUMP_HINTS = {
+  SSH_LEGACY: '환경의 SSH 설정에서 중계 서버의 [구형 서버 호환] 을 켜면 접속할 수 있습니다. 이 방식(SHA-1)은 보안이 약하므로, 가능하면 서버 관리자에게 SSH 서버 업데이트를 요청하세요.',
+  SSH_KEY_REQUIRED: '환경의 SSH 설정에서 중계 서버의 로그인 방식을 [키 파일] 로 바꾸고, 중계 서버에 등록한 키 파일의 경로를 넣으세요.',
+  SSH_KEY_REJECTED: '중계 서버의 ~/.ssh/authorized_keys 에 이 키의 공개 키가 등록되어 있는지, 중계 서버 사용자 이름이 맞는지 확인하세요.',
+  SSH_AUTH: '환경의 SSH 설정에서 중계 서버의 사용자 이름과 비밀번호(키 파일이면 키 암호)를 확인하세요.',
+  SSH_DNS: '중계 서버 주소(IP 또는 호스트 이름)를 확인하세요.',
+  SSH_REFUSED: '중계 서버의 SSH 포트(기본 22)가 맞는지 확인하세요.',
+  SSH_TIMEOUT: '이 PC에서 중계 서버의 SSH 포트로 접속이 허용되어 있는지(방화벽·망 정책) 확인하세요.',
+};
+function asJumpHop(info) {
+  return { ...info, message: '중계 서버: ' + info.message, hint: JUMP_HINTS[info.code] || info.hint, hop: 'jump' };
+}
+
+// 한 서버(대상 또는 중계)의 ssh 오류 → 안내
+function describeHop(m, { auth = 'password', kbdInteractive = false } = {}) {
   const last = m.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^@+$/.test(l)).pop() || 'SSH 연결에 실패했습니다.';
   if (/ssoda: prompt cancelled/i.test(m)) {
     return { code: 'SSH_PROMPT_CANCELLED', message: '서버 질문에 답하지 않아 접속을 멈췄습니다.', hint: '' };
@@ -414,10 +484,15 @@ async function answerPrompt(m, id, onPrompt, stillOpen) {
   return answer;
 }
 
-// 도우미가 보낸 오류 글 → CurlRunError (키 파일 거부는 한국어 안내로)
+// 도우미가 보낸 오류 글 → CurlRunError (키 파일 거부는 한국어 안내로). 'jump server: ' 로 시작하면 중계 서버 설정의 일
 function hostErrorFrom(text) {
-  const info = keyFileProblem(text);
-  if (info) return new CurlRunError(info.message, { code: info.code, hint: info.hint });
+  const jump = /^jump server: /i.test(text);
+  const body = jump ? text.replace(/^jump server: /i, '') : text;
+  const info = keyFileProblem(body);
+  if (info) return new CurlRunError((jump ? '중계 서버: ' : '') + info.message, { code: info.code, hint: info.hint, ...(jump ? { hop: 'jump' } : {}) });
+  if (jump) {
+    return new CurlRunError('중계 서버 설정을 도우미가 받지 않았습니다: ' + body, { code: 'SSH_JUMP_CONFIG', hop: 'jump', hint: '환경의 SSH 설정에서 중계 서버 주소·포트·사용자를 확인하세요.' });
+  }
   return new CurlRunError('도우미 오류: ' + text, { code: 'HOST_ERROR' });
 }
 
@@ -711,10 +786,11 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
         answerPrompt(m, sid, onPrompt, () => !done).then((a) => { if (a != null) prompts += 1; });
       } else if (m.type === 'sshError') {
         const log = b64ToText(m.messageB64);
-        const info = describeSshError(log, { auth: (run.ssh || {}).auth, kbdInteractive: !!(run.ssh || {}).kbdInteractive });
+        const info = describeSshError(log, sshErrorContext(run.ssh));
         fail(new CurlRunError(info.message, {
           code: info.code,
           hint: info.hint,
+          ...(info.hop ? { hop: info.hop } : {}),
           elapsed: performance.now() - t0,
           engine: 'curl',
           terminal: { command, stderr: '', exitCode: null, ssh: { ...sshLabel(ssh), log, failed: true, path: b64ToText(m.pathB64) } },
@@ -763,7 +839,7 @@ export async function runCurl(prepared, curlOpts, { signal, curlPath = '', comma
 
 function sshPayload(ssh) {
   const key = ssh.auth === 'key';
-  return {
+  const out = {
     host: String(ssh.host || '').trim(), port: parseInt(ssh.port, 10) || 22, user: String(ssh.user || '').trim(),
     // 키 파일 로그인이면 비밀번호는 보내지 않는다 (키 암호만)
     password: key ? '' : String(ssh.password ?? ''),
@@ -773,13 +849,35 @@ function sshPayload(ssh) {
     keyPassphrase: key ? String(ssh.keyPassphrase ?? '') : '',
     kbdInteractive: !!ssh.kbdInteractive,
   };
+  // 중계 서버(점프 호스트, 도우미 features 'jump'): 켜져 있을 때만. 서버 질문 받기는 환경 설정(kbdInteractive)을 두 서버에 함께 쓴다
+  const j = ssh.jump;
+  if (j && j.enabled) {
+    const jkey = j.auth === 'key';
+    out.jump = {
+      enabled: true, host: String(j.host || '').trim(), port: parseInt(j.port, 10) || 22, user: String(j.user || '').trim(),
+      password: jkey ? '' : String(j.password ?? ''),
+      legacy: !!j.legacy,
+      auth: jkey ? 'key' : 'password',
+      keyPath: jkey ? String(j.keyPath || '').trim() : '',
+      keyPassphrase: jkey ? String(j.keyPassphrase ?? '') : '',
+    };
+  }
+  return out;
 }
 
-// 터미널 표시용 (비밀번호 제외)
+// ssh 오류를 풀 때 쓰는 그 요청의 설정 (보낸 ssh 블록에서)
+function sshErrorContext(p) {
+  const s = p || {};
+  return { auth: s.auth, kbdInteractive: !!s.kbdInteractive, jump: s.jump || null };
+}
+
+// 터미널 표시용 (비밀번호 제외). via: 거친 중계 서버
 function sshLabel(ssh) {
   if (!ssh) return {};
   const p = sshPayload(ssh);
-  return { label: ssh.label || '', host: p.host, port: p.port, user: p.user };
+  const out = { label: ssh.label || '', host: p.host, port: p.port, user: p.user };
+  if (p.jump) out.via = `${p.jump.user}@${p.jump.host}:${p.jump.port}`;
+  return out;
 }
 
 // 도우미에 한 번 요청하고 응답 하나를 받는다 (SSH 연결 테스트 / 호스트 키 초기화)
@@ -864,8 +962,11 @@ export async function testSsh(ssh, { keepMs = null, onPrompt = null } = {}) {
   const payload = sshPayload(ssh);
   const m = await hostCall({ type: 'sshTest', ssh: payload, keepMs: keepMs ?? sess.keepMs }, ['sshOk', 'sshError'], 40000, { onPrompt });
   const log = b64ToText(m.logB64 || m.messageB64);
-  if (m.type === 'sshError') return { ok: false, ...describeSshError(log, { auth: payload.auth, kbdInteractive: payload.kbdInteractive }), log };
-  return { ok: true, connectMs: m.connectMs, fingerprint: b64ToText(m.fingerprintB64), firstTime: /Permanently added/i.test(log), log, path: b64ToText(m.pathB64) };
+  if (m.type === 'sshError') return { ok: false, ...describeSshError(log, sshErrorContext(payload)), log };
+  return {
+    ok: true, connectMs: m.connectMs, fingerprint: b64ToText(m.fingerprintB64), jumpFingerprint: b64ToText(m.jumpFingerprintB64),
+    firstTime: /Permanently added/i.test(log), log, path: b64ToText(m.pathB64),
+  };
 }
 
 /**
@@ -886,8 +987,9 @@ export async function sshKeyInfo(keyPath) {
 }
 
 // 서버 호스트 키 가져오기 (아직 신뢰하지 않음) → { keys, fingerprints:[...] }
-export async function scanSshHost(ssh) {
-  const m = await hostCall({ type: 'sshScan', ssh: sshPayload(ssh) }, ['sshScanned'], 40000);
+// 중계 서버 뒤의 서버는 도우미가 중계 서버에 로그인해 받아 온다 (그 사이 중계 서버의 서버 질문은 onPrompt 로)
+export async function scanSshHost(ssh, { onPrompt = null } = {}) {
+  const m = await hostCall({ type: 'sshScan', ssh: sshPayload(ssh) }, ['sshScanned'], 40000, { onPrompt });
   const keys = b64ToText(m.keysB64);
   return { keys, fingerprints: b64ToText(m.fingerprintsB64).split(/\r?\n/).filter(Boolean), error: b64ToText(m.errB64) };
 }

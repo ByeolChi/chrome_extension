@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>테스트 값 채우기</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<main>
+  <h1>테스트 값 채우기</h1>
+  <div class="actions">
+    <button id="fill-valid" type="button" class="primary">정상 값으로 채우기</button>
+    <button id="fill-invalid" type="button">틀린 값으로 채우기</button>
+    <label class="check" id="overwrite-row"><input type="checkbox" id="overwrite"> 이미 적힌 칸도 덮어쓰기</label>
+  </div>
+  <div id="confirm" class="confirm" hidden>
+    <p id="confirm-text"></p>
+    <div class="row">
+      <button id="confirm-ok" type="button" class="primary">맞습니다, 채우기</button>
+      <button id="confirm-cancel" type="button">취소</button>
+    </div>
+  </div>
+  <div role="status" aria-live="polite" class="status">
+    <p id="result"></p>
+    <p id="unknown"></p>
+    <ul id="notes"></ul>
+  </div>
+  <footer>
+    <button id="new-persona" type="button" class="link">새 인물로 바꾸기</button>
+    <span aria-hidden="true">·</span>
+    <button id="copy-diag" type="button" class="link" disabled>진단 복사</button>
+    <span aria-hidden="true">·</span>
+    <button id="open-options" type="button" class="link">옵션</button>
+  </footer>
+</main>
+<script src="../core/settings.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>

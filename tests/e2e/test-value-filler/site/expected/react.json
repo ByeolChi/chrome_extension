@@ -1,0 +1,1 @@
+{ "userName": "fullName", "email": "email", "phone": "mobile", "password": "password", "passwordCheck": "passwordConfirm", "source": "choiceSelect", "bio": "longText" }

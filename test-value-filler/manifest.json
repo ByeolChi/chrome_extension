@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "테스트 값 채우기",
+  "version": "0.1.0",
+  "description": "입력 화면에 한국식 테스트 값을 한 번에 채웁니다. 제출은 하지 않습니다.",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxAGDZT+kqIXyHeng+gf/9ejMpyYCGqdWuyZNQdr0CeJkZl5u8Oru5GWdZrL0qwgMDpAQUPcfpEpHAKKPiDf+o5XpiaRu5hyCs/brHPl+Feo/y6tixn64OFSxS1haRtRfKII2pG7Nnbg691M8arcNGng4yjErlC3QDYYXCu4v1/x0I3snwtdMobftw0Dlalpvj7+l/9O3NmLdm80pB7jcqQIIscLq7M+/Cb8svR6fc6AsjGD4bs7eCW3RMjtgeJV1GSz3XvjyGbEoJADnPFJOuyU7x+lrWjYdybetirc3SaVcJPVlhtvtqvFxkAhYqRvYBkoSXSmdGLwoFpy93POZHQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "scripting",
+    "storage"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "테스트 값 채우기",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_page": "options/options.html",
+  "commands": {
+    "fill-last-mode": {
+      "suggested_key": {
+        "default": "Alt+Shift+F"
+      },
+      "description": "마지막에 쓴 모드로 채우기"
+    },
+    "fill-focused-invalid": {
+      "suggested_key": {
+        "default": "Alt+Shift+X"
+      },
+      "description": "커서가 있는 칸만 틀린 값으로"
+    },
+    "fill-next-invalid": {
+      "suggested_key": {
+        "default": "Alt+Shift+N"
+      },
+      "description": "다음 칸 틀리게"
+    }
+  }
+}

@@ -721,7 +721,8 @@ export class RequestView {
     const env = app.activeEnv();
 
     // 실행 방식
-    const seg = ssh ? h('div.ssh-chip', icon('lock', 13), `SSH 터널 · ${env.name} (${ssh.user}@${ssh.host}:${ssh.port})`,
+    const via = ssh && ssh.jump && ssh.jump.enabled ? ` · 중계 ${ssh.jump.user}@${ssh.jump.host}:${ssh.jump.port}` : '';
+    const seg = ssh ? h('div.ssh-chip', icon('lock', 13), `SSH 터널 · ${env.name} (${ssh.user}@${ssh.host}:${ssh.port}${via})`,
       h('button.link-btn', { onclick: () => app.openEnvironment(env.id) }, '설정')) : h('div.seg.engine-seg',
       h('button.seg-btn' + (engine === 'browser' ? '.active' : ''), { onclick: () => this.setEngine('browser') }, icon('globe', 13), '브라우저'),
       h('button.seg-btn' + (engine === 'curl' ? '.active' : ''), { onclick: () => this.setEngine('curl') }, icon('terminal', 13), 'cURL (PC의 curl 실행)'));

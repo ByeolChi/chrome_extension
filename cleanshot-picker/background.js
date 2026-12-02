@@ -4,10 +4,11 @@
  */
 
 /* 공용 가리기 코어(사본은 node scripts/sync-shared.mjs 로 만든다). 피커도 같은 파일을 먼저 싣는다.
-   저장 설정(settings.js)은 설정 화면(options.html)과 함께 쓴다. */
-importScripts('shared/redact-core.js', 'settings.js');
+   저장 설정(settings.js)은 설정 화면(options.html)과 함께 쓴다. ClickGuide 로 보내기는 clickguide.js */
+importScripts('shared/redact-core.js', 'settings.js', 'clickguide.js');
 const RC = globalThis.RedactCore;
 const CS = globalThis.CleanShotSettings;
+const CGX = globalThis.CleanShotClickGuide;
 
 /* 피커보다 먼저: 공용 가리기 코어, 한 번에 정리·사이트별 레시피(recipes.js — 설정 화면도 같은 파일을 쓴다) */
 const INJECT_FILES = ['shared/redact-core.js', 'recipes.js', 'picker.js'];
@@ -97,6 +98,7 @@ const HANDLERS = {
   CLEANSHOT_PING: async () => ({ ok: true }),
 
   /* 현재 화면을 찍어 바로 저장한다. msg.copy 면 저장하지 않고 (가리기를 칠한) PNG 를 돌려준다 — 피커가 클립보드에 넣는다.
+     msg.guide 면 그 PNG 를 ClickGuide 의 "받은 화면"으로 보낸다 (clickguide.js) — ClickGuide 편집기에서 가이드의 단계로 넣는다.
      msg.crop(화면 CSS px)이 있으면 가리기를 칠한 뒤 그 부분만 잘라 낸다 (6 영역, 파일 이름 끝에 -area).
      그다음 저장 설정대로 크기를 바꾸고 주소·시각 띠를 붙여 그 형식으로 만든다 (복사는 늘 PNG). */
   CLEANSHOT_CAPTURE: async (msg, sender) => {
@@ -106,7 +108,8 @@ const HANDLERS = {
     const pageUrl = msg.pageUrl || sender.tab.url;
     const masks = cleanMasks(msg.masks);
     const crop = cleanMasks(msg.crop ? [msg.crop] : [])[0] || null;
-    const fmt = msg.copy ? 'png' : out.outFormat; // 클립보드는 PNG 만 받는다
+    const fmt = msg.copy || msg.guide ? 'png' : out.outFormat; // 클립보드는 PNG 만 받는다. ClickGuide 는 받아서 자기 형식으로 다시 그린다
+    const verb = msg.copy ? '복사하지' : msg.guide ? 'ClickGuide 로 보내지' : '저장하지';
     const dpr = Number(msg.dpr) > 0 ? Number(msg.dpr) : 1;
     // 스크롤 막대 빼기: 피커가 보낸 문서 화면(스크롤 막대를 뺀 부분)만 남긴다. 고른 영역이 있으면 그것이 이미 그 안이다
     const vp = cleanRect({ x: 0, y: 0, ...(msg.viewport || {}) });
@@ -135,7 +138,7 @@ const HANDLERS = {
           try {
             paintMasks(canvas, masks, sx, sy);
           } catch (err) {
-            return { ok: false, error: `가리기 박스를 이미지에 넣지 못해 ${msg.copy ? '복사' : '저장'}하지 않았습니다 (${describe(err)})` };
+            return { ok: false, error: `가리기 박스를 이미지에 넣지 못해 ${verb} 않았습니다 (${describe(err)})` };
           }
         }
         if (cut) {
@@ -157,6 +160,10 @@ const HANDLERS = {
       }
     }
     if (msg.copy) return { ok: true, dataUrl: made.dataUrl, note: made.note || '' };
+    if (msg.guide) {
+      const sent = await CGX.send(CGX.message({ image: made.dataUrl, pageUrl, pageTitle: msg.pageTitle, at, area: !!crop }));
+      return sent.ok && made.note ? { ...sent, note: made.note } : sent;
+    }
     const filename = CS.fileName(out.nameTemplate, { url: pageUrl, title: msg.pageTitle, at, suffix: crop ? '-area' : '', ext: made.ext });
     const res = await save(made.dataUrl, filename, out.askWhere);
     return made.note ? { ...res, note: made.note } : res;

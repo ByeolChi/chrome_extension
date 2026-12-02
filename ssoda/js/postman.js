@@ -7,6 +7,7 @@ import { parseJson } from './checks.js';
 import { parseYaml } from './yaml.js';
 import { isOpenApi, importOpenApi } from './openapi.js';
 import { isHar, importHar } from './har.js';
+import { looksLikeHttpFile, importHttpFile } from './httpfile.js';
 
 export const SCHEMA_V21 = 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json';
 
@@ -53,7 +54,9 @@ export function detectImport(text, { sourceUrl = '' } = {}) {
     const req = newRequest({ url: t });
     return { kind: 'url', request: req, warnings: [], name: t };
   }
-  throw new Error('인식할 수 없는 형식입니다. cURL 명령, Postman Collection(JSON), OpenAPI(JSON·YAML), HAR 또는 URL을 붙여넣어 주세요.');
+  // .http 파일 (VS Code REST Client · IntelliJ HTTP Client) — 주소 하나만 있으면 위에서 새 탭으로 연다
+  if (looksLikeHttpFile(t)) return { kind: 'collection', source: 'http', ...importHttpFile(t) };
+  throw new Error('인식할 수 없는 형식입니다. cURL 명령, Postman Collection(JSON), OpenAPI(JSON·YAML), HAR, .http 파일 또는 URL을 붙여넣어 주세요.');
 }
 
 /* ---------------- Collection 가져오기 ---------------- */

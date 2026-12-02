@@ -121,6 +121,14 @@ def ssh_target(cfg):
     return {'host': host, 'user': user, 'port': port, 'key': key}
 
 
+def refuse_jump(cfg):
+    """No jump server here yet (the Windows helper has it). The extension asks for one only when the pong lists 'jump',
+    so this only stops a request that would otherwise go straight to the server without the jump server."""
+    jump = cfg.get('jump') if isinstance(cfg, dict) else None
+    if isinstance(jump, dict) and jump.get('enabled'):
+        raise ValueError('jump server: this helper does not support a jump server yet')
+
+
 KEY_FILE_MAX = 65536
 
 
@@ -213,6 +221,7 @@ def prepare_tunnel(cfg, folder):
     if not ssh:
         raise RuntimeError('ssh not found. Install the OpenSSH client.')
     t = ssh_target(cfg)
+    refuse_jump(cfg)
     auth, kbd, key_path = auth_of(cfg)
     pw = os.path.join(folder, 'SSH_PW')
     # The secret ssh asks for: the key's passphrase with a key file, otherwise the password
@@ -356,6 +365,7 @@ def host_key_line_ok(line, t):
 def scan_host_keys(cfg, work):
     """Fetch the server's host keys (not trusted yet) so the user can compare the fingerprint."""
     t = ssh_target(cfg)
+    refuse_jump(cfg)
     r = subprocess.run([ssh_tool('ssh-keyscan'), '-p', str(t['port']), '-T', '8', t['host']], stdin=subprocess.DEVNULL,
                        capture_output=True, timeout=20)
     keys = [x.strip() for x in r.stdout.decode('utf-8', 'replace').splitlines() if host_key_line_ok(x, t)]

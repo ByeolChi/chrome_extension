@@ -13,6 +13,10 @@
 
   const IS_TOP = (() => { try { return window.top === window; } catch (_) { return false; } })();
 
+  /* CleanShot Picker(같이 쓰는 캡처 확장)의 툴바를 담은 요소. 그 툴바를 누른 것은 녹화 단계가 아니다.
+     cleanshot-picker/picker.js 의 HOST_ID 와 같아야 한다 (tests/cleanshot-picker/clickguide.test.mjs) */
+  const CLEANSHOT_HOST_ID = '__cleanshot_host__';
+
   let state = { recording: false, paused: false, stepCount: 0 };
   let isTarget = false;       // 이 탭이 녹화 대상인가 (다른 탭에는 바를 띄우지 않고 클릭도 보내지 않는다)
   let settings = null;
@@ -138,9 +142,25 @@
     if (widget) {
       const shown = parseInt(widget.countEl.textContent, 10) || 0;
       widget.countEl.textContent = String(Math.max(shown, state.stepCount || 0));
+      paintLabel();
       widget.host.dataset.paused = state.paused ? '1' : '0';
       widget.pauseBtn.textContent = state.paused ? '재개' : '일시정지';
     }
+  }
+
+  /* 이어서 녹화면 바 글자가 달라진다: "ClickGuide 이어서 녹화 · n단계 추가", 다시 녹화는 "다시 녹화: ‘제목’ — 그 동작을 하면 바꿉니다" */
+  function paintLabel() {
+    const c = state.cont || null;
+    let label = 'ClickGuide 녹화 중';
+    if (c && c.mode === 'replace') {
+      const t = String(c.title || '').trim() || '이 단계';
+      label = `다시 녹화: ‘${t.length > 24 ? t.slice(0, 23) + '…' : t}’ — 그 동작을 하면 바꿉니다`;
+    } else if (c) {
+      label = 'ClickGuide 이어서 녹화';
+    }
+    widget.lblEl.textContent = label;
+    widget.cntEl.style.display = c && c.mode === 'replace' ? 'none' : '';
+    widget.unitEl.textContent = c ? '단계 추가' : '단계';
   }
 
   try {
@@ -549,6 +569,7 @@
     if (!e.isTrusted || e.button !== 0) return;
     const path = (e.composedPath && e.composedPath()) || [e.target];
     if (path.some((n) => n && n.__clickguideWidget)) return;   // 우리 위젯 클릭은 무시
+    if (path.some((n) => n && n.nodeType === 1 && n.id === CLEANSHOT_HOST_ID)) return;   // CleanShot Picker 툴바를 누른 것도 무시
 
     const target = interactiveTarget(path);
     if (!target) return;
@@ -762,7 +783,7 @@
     const bar = document.createElement('div');
     bar.className = 'bar';
     bar.innerHTML = '<span class="grip"></span><span class="dot"></span>'
-      + '<span class="txt">ClickGuide 녹화 중 · <span class="n">0</span>단계</span>'
+      + '<span class="txt"><span class="lbl">ClickGuide 녹화 중</span><span class="cnt"> · <span class="n">0</span><span class="unit">단계</span></span></span>'
       + '<span class="hint">끌어서 옮기기 · 두 번 클릭하면 제자리로 · ×는 숨기기</span>';
     const pauseBtn = document.createElement('button');
     pauseBtn.textContent = '일시정지';
@@ -786,7 +807,12 @@
     bar.append(pauseBtn, stopBtn, hideBtn);
     shadow.append(style, bar);
     document.documentElement.appendChild(host);
-    widget = { host, shadow, bar, countEl: bar.querySelector('.n'), pauseBtn, stopBtn };
+    widget = {
+      host, shadow, bar, countEl: bar.querySelector('.n'), pauseBtn, stopBtn,
+      lblEl: bar.querySelector('.lbl'), cntEl: bar.querySelector('.cnt'), unitEl: bar.querySelector('.unit')
+    };
+    widget.countEl.textContent = String(state.stepCount || 0);
+    paintLabel();
     enableDragging(bar);
     applyBarPos();
     return widget;

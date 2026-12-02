@@ -50,12 +50,12 @@ const MOD = isMac() ? '⌘' : 'Ctrl';
 /* ---------------- 가져오기 ---------------- */
 export function openImport(initialText = '') {
   const ta = h('textarea.import-ta', {
-    placeholder: 'cURL 명령, Postman Collection / Environment JSON, OpenAPI(JSON·YAML), HAR, 또는 URL을 붙여넣으세요\n\n예) curl -X POST https://api.example.com/login -H "Content-Type: application/json" -d \'{"id":"kim"}\'',
+    placeholder: 'cURL 명령, Postman Collection / Environment JSON, OpenAPI(JSON·YAML), HAR, .http 파일, 또는 URL을 붙여넣으세요\n\n예) curl -X POST https://api.example.com/login -H "Content-Type: application/json" -d \'{"id":"kim"}\'',
     spellcheck: 'false',
     autofocus: true,
   });
   ta.value = initialText;
-  const fileIn = h('input', { type: 'file', accept: '.json,.yaml,.yml,.har,.txt,.sh,.curl,application/json,text/plain', multiple: true, style: { display: 'none' } });
+  const fileIn = h('input', { type: 'file', accept: '.json,.yaml,.yml,.har,.http,.rest,.txt,.sh,.curl,application/json,text/plain', multiple: true, style: { display: 'none' } });
   const status = h('div.import-status');
   const drop = h('div.dropzone',
     icon('import', 28),
@@ -152,7 +152,7 @@ export function openImport(initialText = '') {
   });
   const m = openModal({
     title: '가져오기',
-    subtitle: 'cURL · Postman Collection · Environment · OpenAPI · HAR · URL',
+    subtitle: 'cURL · Postman Collection · Environment · OpenAPI · HAR · .http · URL',
     width: 680,
     body: h('div.import', urlRow, ta, drop, status),
     footer: [h('span.foot-hint', `${MOD}+Enter 로 가져오기`), h('div.flex1'), h('button.btn', { onclick: () => m.close() }, '닫기'), importBtn],

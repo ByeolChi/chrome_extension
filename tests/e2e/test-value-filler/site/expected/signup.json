@@ -1,0 +1,6 @@
+{
+  "userid": "username", "pw": "password", "pw2": "passwordConfirm", "name": "fullName", "birth": "birthDate",
+  "hp1": "mobile", "hp2": "mobile", "hp3": "mobile", "email_id": "emailLocal", "email_sel": "emailDomain", "email_domain": "emailDomain",
+  "gender": "choiceRadio", "cert_no": "unknown", "label:전체 동의": "unknown",
+  "agree_terms": "agreeRequired", "agree_privacy": "agreeRequired", "agree_marketing": "agreeOptional"
+}

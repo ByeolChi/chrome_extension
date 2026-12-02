@@ -12,6 +12,7 @@ export const CODEGEN_LANGS = [
   { id: 'httpie', label: 'Shell - HTTPie', lang: 'shell' },
   { id: 'powershell', label: 'PowerShell - Invoke-WebRequest', lang: 'powershell' },
   { id: 'go', label: 'Go - net/http', lang: 'go' },
+  { id: 'http', label: '.http (REST Client · IntelliJ)', lang: 'http' },
 ];
 
 // 설정의 기본 타임아웃(prepare.js 의 timeoutIsDefault)은 Ssoda 가 보낼 때만 쓰고, 복사하거나 코드로 만들 때는 적지 않는다.
@@ -32,6 +33,7 @@ export function generateCode(langId, p, opts = {}) {
     case 'httpie': return genHttpie(p);
     case 'powershell': return genPowerShell(p);
     case 'go': return genGo(p);
+    case 'http': return genHttp(p);
     default: return '';
   }
 }
@@ -396,6 +398,44 @@ function genPowerShell(p) {
   if (p.settings?.timeout) cmd += ` -TimeoutSec ${Math.ceil(p.settings.timeout / 1000)}`;
   out.push(cmd);
   out.push('$response.Content');
+  return out.join('\n');
+}
+
+/* ---------------- .http (VS Code REST Client · IntelliJ HTTP Client) ---------------- */
+// 두 도구가 함께 읽는 부분만 쓴다: ### 구분, # @no-redirect, 요청 줄, 머리글, 빈 줄 뒤 본문, < ./파일 로 파일 넣기.
+// 타임아웃은 두 도구의 적는 법이 달라 적지 않는다. 파일은 .http 파일 옆에 둔다고 보고 ./이름 으로 적는다.
+const HTTP_BOUNDARY = 'SsodaBoundary';
+const httpQuoted = (s) => String(s).replace(/"/g, '%22');
+function genHttp(p) {
+  const b = p.body || { mode: 'none' };
+  const out = ['###'];
+  if (b.mode === 'raw' && /^###/m.test(b.text || '')) out.push('# 주의: 본문에 ### 로 시작하는 줄이 있어, .http 파일에서는 그 줄부터 다른 요청으로 나뉩니다');
+  if (p.settings?.followRedirects === false) out.push('# @no-redirect');
+  out.push(`${p.method} ${p.url}`);
+  for (const h of p.headers) {
+    if (b.mode === 'formdata' && h.key.toLowerCase() === 'content-type' && /multipart/i.test(h.value)) continue;
+    out.push(h.value === '' ? `${h.key}:` : `${h.key}: ${h.value}`);
+  }
+  if (b.mode === 'raw' && b.text) {
+    out.push('', b.text);
+  } else if (b.mode === 'urlencoded') {
+    if (!hasHeader(p, 'content-type')) out.push('Content-Type: application/x-www-form-urlencoded');
+    out.push('', b.fields.map((f) => `${encodeURIComponent(f.key)}=${encodeURIComponent(f.value)}`).join('&'));
+  } else if (b.mode === 'formdata') {
+    out.push(`Content-Type: multipart/form-data; boundary=${HTTP_BOUNDARY}`, '');
+    for (const f of b.fields) {
+      out.push(`--${HTTP_BOUNDARY}`);
+      if (f.type === 'file') {
+        const name = fileName(f.file);
+        out.push(`Content-Disposition: form-data; name="${httpQuoted(f.key)}"; filename="${httpQuoted(name)}"`, 'Content-Type: application/octet-stream', '', `< ./${name}`);
+      } else {
+        out.push(`Content-Disposition: form-data; name="${httpQuoted(f.key)}"`, '', f.value);
+      }
+    }
+    out.push(`--${HTTP_BOUNDARY}--`);
+  } else if (b.mode === 'binary') {
+    out.push('', `< ./${fileName(b.file)}`);
+  }
   return out.join('\n');
 }
 

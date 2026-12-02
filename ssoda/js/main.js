@@ -558,8 +558,8 @@ function vaultBanner(vars, rerender) {
     h('button.btn.btn-sm', { onclick: async () => { if (await app.unlockSecrets()) rerender && rerender(); } }, '잠금 해제'));
 }
 
-// SSH 비밀번호 / 키 암호 입력 (취소하면 null). kind: 'password' | 'passphrase'
-function askSshPassword(env, ssh, { kind = 'password' } = {}) {
+// SSH 비밀번호 / 키 암호 입력 (취소하면 null). kind: 'password' | 'passphrase', hop: 'jump' 이면 중계 서버의 것 (ssh 는 중계 서버 정보)
+function askSshPassword(env, ssh, { kind = 'password', hop = 'target' } = {}) {
   return new Promise((resolve) => {
     let result = null;
     const passphrase = kind === 'passphrase';
@@ -575,9 +575,10 @@ function askSshPassword(env, ssh, { kind = 'password' } = {}) {
     });
     const keyName = String(ssh.keyPath || '').split(/[\\/]/).pop();
     const mins = Math.round(SSH_SECRET_TTL_MS / 60000);
+    const jump = hop === 'jump';
     const m = openModal({
-      title: passphrase ? 'SSH 키 암호' : 'SSH 비밀번호',
-      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}${passphrase ? ` · 키 ${keyName}` : ''}`,
+      title: `${jump ? '중계 서버' : 'SSH'} ${passphrase ? '키 암호' : '비밀번호'}`,
+      subtitle: `${env.name} · ${jump ? '중계 ' : ''}${ssh.user}@${ssh.host}:${ssh.port}${passphrase ? ` · 키 ${keyName}` : ''}`,
       width: 420,
       body: h('div',
         h('label.field', h('span.field-label', passphrase ? `키 파일 ${keyName} 의 암호` : '비밀번호'), input),
@@ -607,9 +608,11 @@ function askSshPrompt(env, ssh, text) {
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.isComposing) submit();
     });
+    // 중계 서버를 거치면 질문은 중계 서버의 것일 수도 있다 (새 OpenSSH 는 질문 앞에 (사용자@서버) 를 붙인다)
+    const via = ssh.jump && ssh.jump.enabled ? ` · 중계 ${ssh.jump.user}@${ssh.jump.host}:${ssh.jump.port}` : '';
     const m = openModal({
       title: 'SSH 서버가 묻습니다',
-      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}`,
+      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}${via}`,
       width: 460,
       className: 'ask-prompt-modal',
       body: h('div.ask-prompt',
@@ -622,17 +625,19 @@ function askSshPrompt(env, ssh, text) {
   });
 }
 
-// 처음 접속하는 SSH 서버의 지문 확인 (신뢰하면 true)
-function askTrustHostKey(env, ssh, scan) {
+// 처음 접속하는 SSH 서버의 지문 확인 (신뢰하면 true). hop: 'jump' 이면 중계 서버(ssh 는 중계 서버 정보), via: 중계 서버를 거쳐 받은 지문이면 그 중계 서버
+function askTrustHostKey(env, ssh, scan, { hop = 'target', via = null } = {}) {
   return new Promise((resolve) => {
     let result = false;
+    const jump = hop === 'jump';
     const ok = h('button.btn.btn-primary', { onclick: () => { result = true; m.close(); } }, '지문이 같습니다 · 저장하고 접속');
     const m = openModal({
-      title: '처음 접속하는 SSH 서버',
-      subtitle: `${env.name} · ${ssh.user}@${ssh.host}:${ssh.port}`,
+      title: jump ? '처음 접속하는 중계 서버' : '처음 접속하는 SSH 서버',
+      subtitle: `${env.name} · ${jump ? '중계 ' : ''}${ssh.user}@${ssh.host}:${ssh.port}`,
       width: 600,
       body: h('div.hostkey-dlg',
         h('div', '이 PC에서 처음 접속하는 서버입니다. 아래 지문이 실제 서버의 지문과 같은지 확인한 뒤에만 접속하세요. 다르면 다른 서버가 중간에서 응답하고 있는 것일 수 있습니다.'),
+        via ? h('div.muted', `이 지문은 중계 서버 ${via.user}@${via.host}:${via.port} 를 거쳐 받았습니다 (중계 서버에만 로그인하고, 이 서버에는 아직 로그인하지 않았습니다).`) : null,
         h('ul.hostkey-list', scan.fingerprints.map((f) => h('li', f))),
         h('div.muted', '서버 관리자에게 지문을 받거나, 서버에서 ', h('code', 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'),
           ' (RSA 는 ssh_host_rsa_key.pub) 결과와 비교하세요. 확인하면 이후에는 묻지 않으며, 서버 키가 바뀌면 접속을 막습니다.')),

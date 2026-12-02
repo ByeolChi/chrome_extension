@@ -17,6 +17,7 @@
   <button id="btn-undo" class="sm ghost" title="되돌리기 (Ctrl+Z)" disabled>되돌리기</button>
   <button id="btn-redo" class="sm ghost" title="다시 하기 (Ctrl+Shift+Z)" disabled>다시 하기</button>
   <button id="btn-ai" class="sm" title="LLM으로 단계 문장을 다듬습니다">AI로 문장 다듬기</button>
+  <button id="btn-continue" class="sm" title="이 가이드의 맨 끝에 이어서 녹화합니다. 마지막 단계의 화면이 열린 탭에서(없으면 새 탭으로 열어) 시작합니다. 단계 하나만 다시 녹화하거나 중간에 끼워 넣으려면 단계의 ⋯ 메뉴를 쓰세요">이어서 녹화</button>
   <button id="btn-play" class="sm" title="이 가이드를 실제 화면 위에서 한 단계씩 따라 합니다 (가이드의 시작 화면을 새 탭으로 엽니다)">따라하기</button>
   <div class="menu">
     <button id="btn-export" class="primary sm">내보내기 ▾</button>
@@ -42,6 +43,27 @@
 </header>
 
 <main>
+  <div id="rec-banner" class="rec-banner card" hidden>
+    <span class="rec-dot"></span>
+    <span id="rec-text"></span>
+    <span class="spacer"></span>
+    <button id="rec-goto" class="sm">녹화 탭 보기</button>
+    <button id="rec-cancel" class="sm ghost" title="새로 녹화한 단계를 버리고 녹화를 끝냅니다. 원래 가이드는 그대로입니다">그만두기</button>
+  </div>
+
+  <section id="inbox" class="inbox card" hidden>
+    <div class="inbox-head">
+      <strong>받은 화면 <span id="inbox-count">0</span>장</strong>
+      <span class="faint">CleanShot Picker 에서 [가이드로] 보낸 캡처입니다. 넣으면 화면이 붙은 메모 단계가 됩니다.</span>
+    </div>
+    <div class="inbox-acts">
+      <label class="inbox-at">넣을 자리 <select id="inbox-at"></select></label>
+      <button id="inbox-all" class="sm primary">모두 넣기</button>
+      <button id="inbox-new" class="sm" title="받은 화면만으로 새 가이드를 만듭니다">새 가이드로 만들기</button>
+    </div>
+    <ul id="inbox-list" class="inbox-list"></ul>
+  </section>
+
   <div id="empty" class="empty card" hidden>
     <h2>아직 가이드가 없습니다</h2>
     <p class="muted">확장 아이콘을 눌러 <strong>녹화 시작</strong>을 누르면, 그때부터의 클릭과 입력이 단계로 기록됩니다.</p>
@@ -91,6 +113,8 @@
           <button class="sm ghost t-more" title="더 보기" aria-label="더 보기">⋯</button>
           <div class="dropdown step-dropdown" hidden>
             <button data-act="note-below">아래에 메모 넣기</button>
+            <button data-act="continue-after">이 단계 뒤에 이어서 녹화</button>
+            <button data-act="rerecord">이 단계 다시 녹화</button>
             <button data-act="merge-up">위 단계와 합치기</button>
             <button data-act="split">단계 나누기 (같은 화면을 복사)</button>
             <button data-act="reset">문장 복원 (자동 생성 문장으로)</button>

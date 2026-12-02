@@ -999,6 +999,10 @@ textarea.input { height: auto; padding: 8px 10px; resize: vertical; line-height:
 .ssh-keyhint { font-size: 12px; margin-top: 6px; color: var(--text-2); }
 .ssh-keyhint:empty { display: none; }
 .ssh-keyhint.bad { color: var(--warn); }
+/* 중계 서버(점프 호스트): 켜면 칸을 한 단 들여 묶는다 */
+.ssh-jump { margin-top: 8px; padding: 2px 12px 10px; border-left: 3px solid var(--accent); background: var(--bg); border-radius: 0 4px 4px 0; }
+.ssh-jump .ssh-grid { margin-top: 8px; }
+.ssh-jump-note { font-size: 12px; margin-top: 8px; line-height: 1.6; }
 .ask-prompt { display: flex; flex-direction: column; gap: 10px; font-size: 13px; line-height: 1.6; }
 .ask-prompt-text { margin: 0; padding: 8px 12px; background: var(--bg-2); border: 1px solid var(--border); border-radius: 4px; font-family: var(--mono); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; }
 .confirm-msg p { margin: 0 0 8px; }

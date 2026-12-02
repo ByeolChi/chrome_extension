@@ -22,10 +22,17 @@
       <p id="target-tab" class="faint hint"></p>
       <p id="start-error" class="error-box" hidden></p>
       <p class="faint hint">시작하면 현재 탭과 여기서 새로 열리는 탭이 기록됩니다. 비밀번호 칸과 화면의 개인정보는 자동으로 가립니다.</p>
+      <div id="cont-box" class="cont-box" hidden>
+        <label for="cont-select" class="faint">기존 가이드에 이어서 녹화 (이 탭에서, 맨 끝에)</label>
+        <div class="cont-row">
+          <select id="cont-select"></select>
+          <button id="cont-start" class="sm">이어서 녹화</button>
+        </div>
+      </div>
     </section>
 
     <section id="live" hidden>
-      <div class="counter"><span id="count">0</span><span class="unit">단계 기록됨</span></div>
+      <div class="counter"><span id="count">0</span><span id="count-unit" class="unit">단계 기록됨</span></div>
       <div class="live-actions">
         <button id="pause">일시정지</button>
         <button id="stop" class="primary">완료하고 편집</button>
@@ -41,6 +48,11 @@
       <button id="play-stop" class="ghost sm">따라하기 끝내기</button>
     </section>
     <p id="play-error" class="error-box" hidden></p>
+
+    <p id="inbox-line" class="inbox-line" hidden>
+      <span>CleanShot 에서 받은 화면 <strong id="inbox-n">0</strong>장</span>
+      <button id="inbox-open" class="sm">편집기에서 넣기</button>
+    </p>
 
     <section id="recent">
       <h2>최근 가이드 <span class="faint h2-hint">▶ 지금 탭에서 따라하기</span></h2>

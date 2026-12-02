@@ -252,7 +252,10 @@ test('백업 검사: 깨진 항목 정리 + workspace 는 복원하지 않음', 
   assert.equal(c.items.length, 2);
   assert.equal(c.items[0].items[0].request.method, 'GET');
   assert.equal(c.items[1].request.url, 'http://x');
-  assert.deepEqual(d.environments[0].ssh, { enabled: true, host: 'h', port: 65535, user: 'u', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true });
+  assert.deepEqual(d.environments[0].ssh, {
+    enabled: true, host: 'h', port: 65535, user: 'u', legacy: false, auth: 'password', keyPath: '', kbdInteractive: false, rememberPassword: true,
+    jump: { enabled: false, host: '', port: 22, user: '', auth: 'password', keyPath: '', legacy: false },
+  });
   assert.equal(d.history[0].request.method, 'GET');
   assert.equal('workspace' in d, false);
 });

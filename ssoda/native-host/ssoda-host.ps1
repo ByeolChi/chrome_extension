@@ -16,7 +16,8 @@
 # Helper 2.1: keyboard-interactive only for environments that turn on "server questions" (its prompt text comes from the
 # server and reaches askpass.cmd through cmd.exe), key file login (IdentityFile, the passphrase in place of the password),
 # "sshKeyInfo" (does the key need a passphrase, its fingerprint) and, in a session, server questions relayed to the
-# extension ("sshPrompt" / "sshAnswer"). The pong lists them in "features".
+# extension ("sshPrompt" / "sshAnswer"), and a jump server ("ssh.jump", like ssh -J: a ProxyCommand written by the helper,
+# see Get-SshProxyCommand). The pong lists them in "features".
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -165,22 +166,97 @@ function Test-SshKeyPath([string]$p) {
   return $full
 }
 
-# ssh -o options for the login method. Keyboard-interactive is used only when the environment turns it on:
-# its prompt text comes from the server and reaches SSH_ASKPASS (askpass.cmd) through cmd.exe.
-function Get-SshAuthArgs($cfg) {
-  $kbd = [bool]$cfg.kbdInteractive
+# ssh options (Name=value) for the login method of one server ($a: the ssh block or its "jump" block). Keyboard-interactive
+# is used only when the environment turns it on: its prompt text comes from the server and reaches SSH_ASKPASS
+# (askpass.cmd) through cmd.exe. $conf: the key path is written for a config file (see ConvertTo-SshConfPath).
+function Get-SshAuthOptions($a, [bool]$kbd, [bool]$conf) {
   $kbdOpt = 'KbdInteractiveAuthentication=no'
   if ($kbd) { $kbdOpt = 'KbdInteractiveAuthentication=yes' }
-  if ([string]$cfg.auth -eq 'key') {
-    $key = Test-SshKeyPath ([string]$cfg.keyPath)
+  if ([string]$a.auth -eq 'key') {
+    $key = Test-SshKeyPath ([string]$a.keyPath)
+    if ($conf) { $key = ConvertTo-SshConfPath $key }
     $pref = 'PreferredAuthentications=publickey'
     if ($kbd) { $pref = 'PreferredAuthentications=publickey,keyboard-interactive' }
-    return @('-o', 'PubkeyAuthentication=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
-      '-o', ('IdentityFile="' + $key + '"'), '-o', $kbdOpt, '-o', $pref)
+    return @('PubkeyAuthentication=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', ('IdentityFile="' + $key + '"'), $kbdOpt, $pref)
   }
   $pref = 'PreferredAuthentications=password'
   if ($kbd) { $pref = 'PreferredAuthentications=keyboard-interactive,password' }
-  return @('-o', 'PubkeyAuthentication=no', '-o', $kbdOpt, '-o', $pref)
+  return @('PubkeyAuthentication=no', $kbdOpt, $pref)
+}
+
+# The login options as ssh -o arguments
+function Get-SshAuthArgs($cfg) {
+  $argv = @()
+  foreach ($o in @(Get-SshAuthOptions $cfg ([bool]$cfg.kbdInteractive) $false)) { $argv += @('-o', $o) }
+  return $argv
+}
+
+# ---- jump server (like ssh -J): a server this PC cannot reach is reached through the jump server ----
+# ProxyJump itself is not used: Windows OpenSSH hands the inner ssh only -l -p -J -F (the -F path unquoted) and none of the
+# -o options, so the jump server connection would skip the strict host key check. The helper writes its own ProxyCommand
+# and a config file for the inner ssh with the tunnel's safety options. Both logins ask through the relay askpass, and the
+# helper answers each with that server's own secret (Update-CsPrompt). The environment's "server questions" setting
+# applies to both servers.
+function Test-SshJump($cfg) { return ($null -ne $cfg -and $null -ne $cfg.jump -and $cfg.jump.enabled -eq $true) }
+
+# The jump server, checked like the server (Get-SshTarget). Its user goes on the ProxyCommand line, which ssh checks for
+# balanced quotes, so a single quote is refused too.
+function Get-SshJumpTarget($cfg) {
+  try { $jt = Get-SshTarget $cfg.jump } catch { throw ('jump server: ' + $_.Exception.Message) }
+  if ($jt.User -match "'") { throw 'jump server: invalid SSH user' }
+  if ($jt.Key -eq (Get-SshTarget $cfg).Key) { throw 'jump server: the jump server is the server itself' }
+  return $jt
+}
+
+function Test-SshJumpKeyPath($cfg) {
+  try { return (Test-SshKeyPath ([string]$cfg.jump.keyPath)) } catch { throw ('jump server: ' + $_.Exception.Message) }
+}
+
+# A path for an ssh config file: forward slashes (in a config file a backslash can start an escape) and %% for a literal %
+# (ssh expands %-tokens in IdentityFile)
+function ConvertTo-SshConfPath([string]$p) { return $p.Replace('\', '/').Replace('%', '%%') }
+
+# Config file for the inner ssh (the connection to the jump server): the same safety options as the tunnel itself
+function Write-SshJumpConf($cfg, [string]$file) {
+  $j = $cfg.jump
+  $lines = @(
+    '# Ssoda: the connection to the jump server (started through ProxyCommand)',
+    'StrictHostKeyChecking yes',
+    ('UserKnownHostsFile "' + $script:knownHosts.Replace('\', '/') + '"'),
+    'ConnectTimeout 10', 'ServerAliveInterval 15', 'ServerAliveCountMax 2', 'NumberOfPasswordPrompts 1', 'GSSAPIAuthentication no')
+  foreach ($o in @(Get-SshAuthOptions $j ([bool]$cfg.kbdInteractive) $true)) {
+    $i = $o.IndexOf('=')
+    $lines += ($o.Substring(0, $i) + ' ' + $o.Substring($i + 1))
+  }
+  if ($j.legacy) { $lines += @('HostKeyAlgorithms +ssh-rsa', 'KexAlgorithms +diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1') }
+  [IO.File]::WriteAllText($file, (($lines -join "`n") + "`n"), $script:utf8)
+}
+
+# The ProxyCommand line for the tunnel's own config file: the inner ssh logs in to the jump server and forwards its
+# stdin / stdout to the server (-W). Windows OpenSSH starts it without a shell (posix_spawnp, then CreateProcessW with the
+# line as it is when it starts with a quote). ssh expands %h %p and stops on any other %, so a literal % is written %%.
+function Get-SshProxyCommand([string]$ssh, [string]$jumpConf, $jt) {
+  # A 32-bit helper reaches the 64-bit ssh.exe through Sysnative; ssh.exe itself (64-bit) starts the inner ssh from System32
+  $inner = $ssh -replace '(?i)\\Sysnative\\', '\System32\'
+  $head = '"' + $inner + '" -F "' + $jumpConf + '" -l ' + $jt.User + ' -p ' + $jt.Port
+  return ($head.Replace('%', '%%') + ' -W "[%h]:%p" ' + $jt.Host.Replace('%', '%%'))
+}
+
+# ssh arguments that only fetch the host key of a server behind the jump server: the key the server shows is accepted into
+# a scratch known_hosts file (never the trusted one) and every login method is off, so ssh ends after the key exchange
+# without logging in to the server. Only the jump server login asks (relay askpass).
+function Get-SshScanArgs($cfg, $t, [string]$conf, [string]$dir) {
+  $argv = @(
+    '-F', $conf, '-N', '-T', '-p', [string]$t.Port, '-l', $t.User,
+    '-o', 'StrictHostKeyChecking=accept-new', '-o', ('UserKnownHostsFile="' + (Join-Path $dir 'scan_known_hosts') + '"'),
+    '-o', ('GlobalKnownHostsFile="' + (Join-Path $dir 'no_known_hosts') + '"'), '-o', 'HashKnownHosts=no', '-o', 'UpdateHostKeys=no',
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=300', '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no',
+    '-o', 'PubkeyAuthentication=no', '-o', 'HostbasedAuthentication=no', '-o', 'GSSAPIAuthentication=no', '-o', 'IdentityAgent=none')
+  if ($cfg.legacy) {
+    $argv += @('-o', 'HostKeyAlgorithms=+ssh-rsa', '-o', 'KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1')
+  }
+  $argv += $t.Host
+  return ,$argv
 }
 
 # The secret ssh asks for: the key's passphrase with a key file, otherwise the password
@@ -191,12 +267,16 @@ function Get-SshSecret($cfg) {
 
 # ssh arguments for a tunnel with a SOCKS5 proxy on 127.0.0.1:<port> ($t: Get-SshTarget)
 function Get-SshArgs($cfg, $t, [string]$conf, [int]$port) {
+  # Through a jump server the server's greeting comes only after the jump server login, which may wait for an answer
+  # (OTP): ssh's own limit would cut it, so the helper's time limit (Update-CsStarting) applies instead
+  $connect = 'ConnectTimeout=10'
+  if (Test-SshJump $cfg) { $connect = 'ConnectTimeout=300' }
   # The path is quoted for OpenSSH: unquoted, a space in it (C:\Users\Hong Gildong\...) splits it into two file names,
   # so the trusted key is never found and every request asks to trust the server again.
   $argv = @(
     '-F', $conf, '-N', '-T', '-D', ('127.0.0.1:' + $port), '-p', [string]$t.Port, '-l', $t.User,
     '-o', 'StrictHostKeyChecking=yes', '-o', ('UserKnownHostsFile="' + $script:knownHosts + '"'),
-    '-o', 'ExitOnForwardFailure=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
+    '-o', 'ExitOnForwardFailure=yes', '-o', $connect, '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=2',
     '-o', 'NumberOfPasswordPrompts=1', '-o', 'GSSAPIAuthentication=no')
   $argv += Get-SshAuthArgs $cfg
   if ($cfg.legacy) {
@@ -230,6 +310,8 @@ function Start-SshTunnel($cfg) {
   $ssh = Find-Ssh
   if (-not $ssh) { throw 'ssh.exe not found. Windows 10 (1809+) and Windows 11 include the OpenSSH client (Settings > Optional features > OpenSSH Client).' }
   $t = Get-SshTarget $cfg
+  # A jump server asks two logins and needs the relay askpass of the session (helper 2.0)
+  if (Test-SshJump $cfg) { throw 'jump server: needs the helper session (Ssoda 1.7 or later)' }
   New-Item -ItemType Directory -Path (Split-Path -Parent $script:knownHosts) -Force | Out-Null
   # A bad key path stops here, before any secret is written to disk
   if ([string]$cfg.auth -eq 'key') { [void](Test-SshKeyPath ([string]$cfg.keyPath)) }
@@ -334,6 +416,7 @@ function Find-SshTool([string]$name) {
 # Fetch the server's host keys (not trusted yet) so the user can compare the fingerprint
 function Get-SshHostKeys($cfg) {
   $t = Get-SshTarget $cfg
+  if (Test-SshJump $cfg) { throw 'jump server: needs the helper session (Ssoda 1.7 or later)' }
   $scan = Find-SshTool 'ssh-keyscan.exe'
   $r = Invoke-Curl $scan @('-p', [string]$t.Port, '-T', '8', $t.Host) 20000
   $keys = @(([string]$r.Out) -split "`r?`n" | Where-Object { Test-HostKeyLine $_ $t })
@@ -546,7 +629,7 @@ function Send-Pong($msg, [string]$id, [bool]$session) {
   $s = '{"type":"pong"'
   if ($id) { $s += ',"id":"' + $id + '"' }
   # features: what this helper can do (the extension turns features on by this list, not by the version)
-  $s += ',"hostVersion":"' + $HostVersion + '","platform":"windows","features":["kbdOptIn","key","prompt"],"curlB64":"' + (To-B64Text $ver) + '","pathB64":"' + (To-B64Text $curl) +
+  $s += ',"hostVersion":"' + $HostVersion + '","platform":"windows","features":["kbdOptIn","key","prompt","jump"],"curlB64":"' + (To-B64Text $ver) + '","pathB64":"' + (To-B64Text $curl) +
     '","sshB64":"' + (To-B64Text $sshVer) + '","sshPathB64":"' + (To-B64Text $ssh) + '"'
   if ($session) { $s += ',"session":true' }
   Send-Json ($s + '}')
@@ -705,9 +788,20 @@ function Get-CsTunnelKey($cfg) {
   $keyPath = ''
   if ([string]$cfg.auth -eq 'key') { $auth = 'key'; $keyPath = ([string]$cfg.keyPath).Trim() }
   $secrets = [string]$cfg.password + [char]0 + [string]$cfg.keyPassphrase
+  # Through a jump server: the jump server, its login and its secret are part of the key too
+  $via = ''
+  if (Test-SshJump $cfg) {
+    $j = $cfg.jump
+    $jt = Get-SshJumpTarget $cfg
+    $jauth = 'password'
+    $jkey = ''
+    if ([string]$j.auth -eq 'key') { $jauth = 'key'; $jkey = ([string]$j.keyPath).Trim() }
+    $via = '|via ' + $jt.User + '@' + $jt.Key + '|' + [string][bool]$j.legacy + '|' + $jauth + '|' + $jkey
+    $secrets += [char]0 + [string]$j.password + [char]0 + [string]$j.keyPassphrase
+  }
   $sha = [Security.Cryptography.SHA256]::Create()
   try { $h = [BitConverter]::ToString($sha.ComputeHash($script:utf8.GetBytes($secrets))) } finally { $sha.Dispose() }
-  return ($t.User + '@' + $t.Key + '|' + [string][bool]$cfg.legacy + '|' + $auth + '|' + $keyPath + '|' + [string][bool]$cfg.kbdInteractive + '|' + $h)
+  return ($t.User + '@' + $t.Key + '|' + [string][bool]$cfg.legacy + '|' + $auth + '|' + $keyPath + '|' + [string][bool]$cfg.kbdInteractive + $via + '|' + $h)
 }
 
 # The open tunnel to this server (or the one still connecting), otherwise a new one. $fresh: always a new connection.
@@ -721,11 +815,13 @@ function Get-CsTunnel($cfg, [bool]$fresh) {
   return (New-CsTunnel $cfg $key)
 }
 
-# Server questions (keyboard-interactive, e.g. an OTP code) relayed to the extension. Used only when the environment turns
-# "server questions" on. ssh starts SSH_ASKPASS once per question: this askpass writes the question to PROMPT and waits
-# (up to about 3 minutes) for the helper to write ANSWER (or ABORT). The helper answers ssh's own password / passphrase
-# questions itself and sends the others to the extension ("sshPrompt"), which answers with "sshAnswer".
-# Note: ssh hands the question text to this .cmd through cmd.exe, which is why the setting is off by default.
+# Server questions (keyboard-interactive, e.g. an OTP code) relayed to the extension. Used when the environment turns
+# "server questions" on, and through a jump server (two logins, each with its own secret). ssh starts SSH_ASKPASS once per
+# question: this askpass writes the question to PROMPT and waits (up to about 3 minutes) for the helper to write ANSWER
+# (or ABORT). The helper answers ssh's own password / passphrase questions itself and sends the others to the extension
+# ("sshPrompt"), which answers with "sshAnswer".
+# Note: ssh hands the question text to this .cmd through cmd.exe, which is why server questions are off by default.
+# Without them ssh asks only its own questions, built from the checked user, host and key path.
 $script:relayAskpass = (@(
     '@echo off',
     'setlocal DisableDelayedExpansion',
@@ -748,17 +844,24 @@ $script:relayAskpass = (@(
     'exit /b 0'
   ) -join "`r`n") + "`r`n"
 
-function New-CsTunnel($cfg, [string]$key) {
+# $mode 'tunnel': a SOCKS tunnel (ssh -D). 'scan': only fetch the host key of a server behind the jump server
+# (Get-SshScanArgs: the connection ends without logging in to the server).
+function New-CsTunnel($cfg, [string]$key, [string]$mode = 'tunnel') {
   $ssh = Find-Ssh
   if (-not $ssh) { throw 'ssh.exe not found. Windows 10 (1809+) and Windows 11 include the OpenSSH client (Settings > Optional features > OpenSSH Client).' }
   $tg = Get-SshTarget $cfg
+  $scan = ($mode -eq 'scan')
+  $jt = $null
+  if (Test-SshJump $cfg) { $jt = Get-SshJumpTarget $cfg }
+  # A bad key path stops here, before any secret is written to disk
+  if (-not $scan -and [string]$cfg.auth -eq 'key') { [void](Test-SshKeyPath ([string]$cfg.keyPath)) }
+  if ($jt -and [string]$cfg.jump.auth -eq 'key') { [void](Test-SshJumpKeyPath $cfg) }
   $script:seq++
   $dir = Join-Path $script:work ('t' + $script:seq)
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
   New-Item -ItemType Directory -Path (Split-Path -Parent $script:knownHosts) -Force | Out-Null
-  # A bad key path stops here, before any secret is written to disk
-  if ([string]$cfg.auth -eq 'key') { [void](Test-SshKeyPath ([string]$cfg.keyPath)) }
-  $relay = [bool]$cfg.kbdInteractive
+  # Server questions, or two logins through a jump server: every question goes through the relay askpass
+  $relay = [bool]$cfg.kbdInteractive -or ($null -ne $jt)
   $pw = Join-Path $dir 'SSH_PW'
   $askpass = Join-Path $dir 'askpass.cmd'
   if ($relay) {
@@ -768,23 +871,46 @@ function New-CsTunnel($cfg, [string]$key) {
     [IO.File]::WriteAllText($pw, (Get-SshSecret $cfg), $script:utf8)
     [IO.File]::WriteAllText($askpass, "@type `"%~dp0SSH_PW`"`r`n", (New-Object System.Text.ASCIIEncoding))
   }
-  # Empty config file: the user's ~/.ssh/config must not change how the tunnel is opened
+  # Our own config file (empty, or only the jump server's ProxyCommand): the user's ~/.ssh/config must not change how the
+  # tunnel is opened. UTF-8 without BOM: the paths in it may hold non-ASCII user names.
   $conf = Join-Path $dir 'ssh_config'
-  [IO.File]::WriteAllText($conf, '', (New-Object System.Text.ASCIIEncoding))
-  $port = Get-FreePort
+  $confText = ''
+  if ($jt) {
+    $jconf = Join-Path $dir 'jump.conf'
+    Write-SshJumpConf $cfg $jconf
+    $confText = "# Ssoda: the server is reached through the jump server`n" + 'ProxyCommand ' + (Get-SshProxyCommand $ssh $jconf $jt) + "`n"
+  }
+  [IO.File]::WriteAllText($conf, $confText, $script:utf8)
+  $port = 0
+  if ($scan) { $argv = Get-SshScanArgs $cfg $tg $conf $dir }
+  else {
+    $port = Get-FreePort
+    $argv = Get-SshArgs $cfg $tg $conf $port
+  }
+  # The logins the relay answers for, in login order (the jump server logs in first). A scan never logs in to the server.
+  $hops = @()
+  if ($relay) {
+    if ($jt) { $hops += (New-CsHop $cfg.jump $jt) }
+    if (-not $scan) { $hops += (New-CsHop $cfg $tg) }
+  }
+  # Two logins take longer; a question being answered stops this limit (Update-CsStarting)
+  $deadline = 25000
+  if ($jt) { $deadline = 40000 }
   $p = New-Object System.Diagnostics.Process
-  $p.StartInfo = New-SshStartInfo $ssh (Get-SshArgs $cfg $tg $conf $port) $askpass
+  $p.StartInfo = New-SshStartInfo $ssh $argv $askpass
   [void]$p.Start()
   $p.StandardInput.Close()
   $t = @{
     Seq = $script:seq
     Key = $key
+    Mode = $mode
     Dir = $dir
     Pw = $pw
     Proc = $p
     Port = $port
     Ssh = $ssh
     Target = $tg
+    JumpTarget = $jt
     State = 'starting'
     Sw = [Diagnostics.Stopwatch]::StartNew()
     Ms = 0
@@ -803,10 +929,8 @@ function New-CsTunnel($cfg, [string]$key) {
     Err = ''
     # server question relay (see $script:relayAskpass)
     Relay = $relay
-    Password = ''
-    Passphrase = ''
-    PwUsed = $false
-    PassUsed = $false
+    Ask = [bool]$cfg.kbdInteractive
+    Hops = $hops
     PromptN = 0
     PromptText = ''
     PromptJob = $null
@@ -814,14 +938,40 @@ function New-CsTunnel($cfg, [string]$key) {
     WaitSince = [int64]0
     AnswerPending = $false
     Cancelled = $false
-    Deadline = [int64]25000
-  }
-  if ($relay) {
-    $t.Password = [string]$cfg.password
-    if ([string]$cfg.auth -eq 'key') { $t.Password = ''; $t.Passphrase = [string]$cfg.keyPassphrase }
+    Deadline = [int64]$deadline
   }
   $script:tunnels[$t.Seq] = $t
   return $t
+}
+
+# One login the relay answers for: its user@host as ssh shows it in questions, its key file and its secret
+function New-CsHop($c, $tt) {
+  $h = @{ User = $tt.User; Host = $tt.Host; KeyId = ''; Password = ''; Passphrase = ''; PwUsed = $false; PassUsed = $false }
+  if ([string]$c.auth -eq 'key') {
+    $h.KeyId = Get-CsPathId (Test-SshKeyPath ([string]$c.keyPath))
+    $h.Passphrase = [string]$c.keyPassphrase
+  } else { $h.Password = [string]$c.password }
+  return $h
+}
+
+# A key path to compare with the one ssh shows (the jump server's config file writes it with forward slashes)
+function Get-CsPathId([string]$p) { return $p.Trim().Replace('\', '/').ToLowerInvariant() }
+
+# The logins a question can be for, in login order. A question that names its login ("user@host's password:",
+# "(user@host) ..." from OpenSSH 8.4 on, or the key of "Enter passphrase for key '...'") gets only that one; otherwise the
+# order decides: the jump server login ends before the server login starts.
+function Get-CsPromptHops($t, [string]$text) {
+  $hops = @($t.Hops)
+  if ($hops.Count -le 1) { return $hops }
+  $u = ''
+  $hs = ''
+  $k = ''
+  if ($text -match "passphrase for key '([^']+)'") { $k = Get-CsPathId $Matches[1] }
+  elseif ($text -match '^\((.+)@([^@()]+)\) ') { $u = $Matches[1]; $hs = $Matches[2] }
+  elseif ($text -match "^(.+)@([^@]+)'s password") { $u = $Matches[1]; $hs = $Matches[2] }
+  $named = @($hops | Where-Object { ($k -and $_.KeyId -eq $k) -or ($u -and $_.User -eq $u -and $_.Host -eq $hs) })
+  if ($named.Count) { return $named }
+  return $hops
 }
 
 # The question ssh is asking (written by the relay askpass). cmd writes it in the console code page.
@@ -853,7 +1003,7 @@ function Stop-CsPrompt($t) {
 # A request waiting for this tunnel that can show the question (not $except)
 function Find-CsPromptJob($t, [string]$except) {
   foreach ($job in @($script:jobs.Values)) {
-    if ($job.Id -ne $except -and $job.Tunnel -and $job.Tunnel.Seq -eq $t.Seq -and ($job.Kind -eq 'test' -or $job.State -eq 'tunnel')) { return $job }
+    if ($job.Id -ne $except -and $job.Tunnel -and $job.Tunnel.Seq -eq $t.Seq -and ($job.Kind -eq 'test' -or $job.Kind -eq 'scan' -or $job.State -eq 'tunnel')) { return $job }
   }
   return $null
 }
@@ -865,7 +1015,7 @@ function Send-CsPrompt($t, $job) {
   Send-CsReply $job.Id 'sshPrompt' ('"n":' + $t.PromptN + ',"promptB64":"' + (To-B64Text $t.PromptText) + '"')
 }
 
-# A new question from ssh: answer the password / passphrase ourselves (once each), ask the extension for the rest
+# A new question from ssh: answer each login's password / passphrase ourselves (once each), ask the extension for the rest
 function Update-CsPrompt($t) {
   if (-not $t.Relay -or $t.Waiting -or $t.Cancelled) { return }
   if ($t.AnswerPending) {
@@ -877,17 +1027,28 @@ function Update-CsPrompt($t) {
   $text = Read-CsPromptText $file
   $t.PromptN++
   $t.PromptText = $text
-  if ($text -match 'passphrase for key' -and $t.Passphrase -ne '' -and -not $t.PassUsed) {
-    $t.PassUsed = $true
-    Write-CsAnswer $t $t.Passphrase
-    return
+  $hops = @(Get-CsPromptHops $t $text)
+  if ($text -match 'passphrase for key') {
+    foreach ($h in $hops) {
+      if ($h.Passphrase -ne '' -and -not $h.PassUsed) {
+        $h.PassUsed = $true
+        Write-CsAnswer $t $h.Passphrase
+        return
+      }
+    }
   }
-  if ($text -match 'password' -and $t.Password -ne '' -and -not $t.PwUsed) {
-    $t.PwUsed = $true
-    Write-CsAnswer $t $t.Password
-    return
+  elseif ($text -match 'password') {
+    foreach ($h in $hops) {
+      if ($h.Password -ne '' -and -not $h.PwUsed) {
+        $h.PwUsed = $true
+        Write-CsAnswer $t $h.Password
+        return
+      }
+    }
   }
-  $job = Find-CsPromptJob $t ''
+  # Anything else is a question from the server: only environments that turn server questions on show it
+  $job = $null
+  if ($t.Ask) { $job = Find-CsPromptJob $t '' }
   if (-not $job) { Stop-CsPrompt $t; return }
   Send-CsPrompt $t $job
 }
@@ -943,8 +1104,10 @@ function Get-CsLogSince($t, [int64]$mark) {
 function Remove-CsSecrets($t) {
   Remove-Item -LiteralPath $t.Pw -Force -ErrorAction SilentlyContinue
   foreach ($n in @('ANSWER', 'ANSWER.tmp', 'PROMPT', 'PROMPT.tmp')) { Remove-Item -LiteralPath (Join-Path $t.Dir $n) -Force -ErrorAction SilentlyContinue }
-  $t.Password = ''
-  $t.Passphrase = ''
+  foreach ($h in @($t.Hops)) {
+    $h.Password = ''
+    $h.Passphrase = ''
+  }
 }
 
 function Set-CsTunnelReady($t) {
@@ -1003,6 +1166,8 @@ function Update-CsStarting($t) {
     if (($t.Sw.ElapsedMilliseconds - $t.WaitSince) -ge 200000) { Stop-CsPrompt $t; Set-CsTunnelFailed $t 'ssh: the server question was not answered'; return }
   }
   elseif ($t.Sw.ElapsedMilliseconds -ge $t.Deadline) { Set-CsTunnelFailed $t 'ssh: connection timed out'; return }
+  # A scan connection opens no SOCKS port: it ends by itself once the server has shown its key
+  if ($t.Mode -eq 'scan') { return }
   if ($t.Probe -and $t.Probe.IsCompleted) {
     $ok = ($t.Probe.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) -and $t.ProbeClient.Connected
     try { $t.ProbeClient.Close() } catch { }
@@ -1039,11 +1204,12 @@ function Update-CsTunnels {
   }
 }
 
-# After "reset host key": the trust is gone, so the tunnels to that server close (busy ones when their request ends)
+# After "reset host key": the trust is gone, so the tunnels to that server, or through it as the jump server, close
+# (busy ones when their request ends)
 function Close-CsHostTunnels($cfg) {
   $tg = Get-SshTarget $cfg
   foreach ($t in @($script:tunnels.Values)) {
-    if ($t.Target.Key -eq $tg.Key) {
+    if ($t.Target.Key -eq $tg.Key -or ($t.JumpTarget -and $t.JumpTarget.Key -eq $tg.Key)) {
       if ($t.Users -le 0) { Close-CsTunnel $t } else { $t.Retired = $true }
     }
   }
@@ -1235,7 +1401,10 @@ function Update-CsTest($job) {
   if ($t.State -ne 'ready') { Send-CsSshError $job.Id $t; Close-CsJob $job; return }
   foreach ($o in @($script:tunnels.Values)) { if ($o.Seq -ne $t.Seq -and $o.Key -eq $t.Key) { $o.Retired = $true } }
   $fp = Get-HostFingerprint $t.Target $t.Ssh
-  Send-CsReply $job.Id 'sshOk' ('"connectMs":' + $t.Ms + ',"logB64":"' + (To-B64Text $t.Log.ToString()) + '","fingerprintB64":"' + (To-B64Text $fp) + '","pathB64":"' + (To-B64Text $t.Ssh) + '"')
+  $jfp = ''
+  if ($t.JumpTarget) { $jfp = Get-HostFingerprint $t.JumpTarget $t.Ssh }
+  Send-CsReply $job.Id 'sshOk' ('"connectMs":' + $t.Ms + ',"logB64":"' + (To-B64Text $t.Log.ToString()) + '","fingerprintB64":"' + (To-B64Text $fp) +
+    '","jumpFingerprintB64":"' + (To-B64Text $jfp) + '","pathB64":"' + (To-B64Text $t.Ssh) + '"')
   Close-CsJob $job
 }
 
@@ -1245,6 +1414,15 @@ function Start-CsScan($msg) {
   $job = @{ Kind = 'scan'; Id = $id; Dir = $null; Proc = $null; Tunnel = $null; KeepMs = 0 }
   $script:jobs[$id] = $job
   $job.Target = Get-SshTarget $msg.ssh
+  if (Test-SshJump $msg.ssh) {
+    # This PC cannot reach a server behind the jump server: log in to the jump server and take the key the server shows.
+    # The scan connection is never reused (Retired) and ends without logging in to the server.
+    $t = New-CsTunnel $msg.ssh ('scan|' + $id) 'scan'
+    $t.Retired = $true
+    $t.Users += 1
+    $job.Tunnel = $t
+    return
+  }
   $scan = Find-SshTool 'ssh-keyscan.exe'
   $r = Start-CsProc $scan @('-p', [string]$job.Target.Port, '-T', '8', $job.Target.Host) $script:work $false
   $job.Proc = $r.Proc
@@ -1254,6 +1432,20 @@ function Start-CsScan($msg) {
 }
 
 function Update-CsScan($job) {
+  if ($job.Tunnel) {
+    # Through the jump server: the scan connection ends by itself (it never logs in to the server). The key the server
+    # showed is in the scan connection's own known_hosts file; without it the connection's log says why (jump server login)
+    $t = $job.Tunnel
+    if ($t.State -eq 'starting') { return }
+    $f = Join-Path $t.Dir 'scan_known_hosts'
+    $keys = @()
+    if (Test-Path -LiteralPath $f) { $keys = @([IO.File]::ReadAllLines($f) | Where-Object { Test-HostKeyLine $_ $job.Target }) }
+    $err = ''
+    if (-not $keys.Count) { $err = [string]$t.Err }
+    Send-CsScanned $job.Id $keys $err
+    Close-CsJob $job
+    return
+  }
   if (-not $job.Proc.HasExited) {
     if ($job.Sw.ElapsedMilliseconds -ge 20000) { try { $job.Proc.Kill() } catch { } }
     return
@@ -1261,9 +1453,16 @@ function Update-CsScan($job) {
   if (-not ($job.OutTask.IsCompleted -and $job.ErrTask.IsCompleted)) { return }
   $t = $job.Target
   $keys = @(([string]$job.OutTask.Result) -split "`r?`n" | Where-Object { Test-HostKeyLine $_ $t })
+  Send-CsScanned $job.Id $keys ([string]$job.ErrTask.Result)
+  Close-CsJob $job
+}
+
+# "sshScanned": the host key lines (not trusted yet) and their fingerprints for the user to compare
+function Send-CsScanned([string]$id, $keys, [string]$err) {
+  $keys = @($keys | Where-Object { $_ })
   $fp = ''
   if ($keys.Count) {
-    $f = Join-Path $script:work ('SCAN-' + $job.Id)
+    $f = Join-Path $script:work ('SCAN-' + $id)
     [IO.File]::WriteAllLines($f, [string[]]$keys, (New-Object System.Text.ASCIIEncoding))
     try {
       $kg = Find-SshTool 'ssh-keygen.exe'
@@ -1271,8 +1470,7 @@ function Update-CsScan($job) {
     } catch { $fp = '' }
     Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
   }
-  Send-CsReply $job.Id 'sshScanned' ('"keysB64":"' + (To-B64Text ($keys -join "`n")) + '","fingerprintsB64":"' + (To-B64Text $fp) + '","errB64":"' + (To-B64Text ([string]$job.ErrTask.Result)) + '"')
-  Close-CsJob $job
+  Send-CsReply $id 'sshScanned' ('"keysB64":"' + (To-B64Text ($keys -join "`n")) + '","fingerprintsB64":"' + (To-B64Text $fp) + '","errB64":"' + (To-B64Text $err) + '"')
 }
 
 function Close-CsJob($job) {

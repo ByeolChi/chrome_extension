@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>견본 2 — React 방식 가입</title>
+<style>
+  body { font: 14px sans-serif; margin: 16px; }
+  .row { margin: 8px 0; }
+  .err { color: #c00; font-size: 12px; margin-left: 8px; }
+</style>
+</head>
+<body>
+<h1>가입 (React 방식)</h1>
+<!-- 견본 화면 2 (설계서 16.1): 값이 "상태"로 관리되는 화면. 외부 라이브러리를 쓰지 않으므로 React 가 칸 값을 알아채는 방식(값 추적기)을
+     그대로 흉내 낸다. 칸마다 마지막으로 안 값을 기억하고, input 신호가 왔을 때 실제 값이 기억과 다를 때만 상태를 바꾼다.
+     상태가 바뀌면 화면 전체를 다시 그리며 칸 값을 상태로 되돌린다(제어 칸). 제출은 상태로 검사한다.
+     함정: 라벨 없이 placeholder 만 있는 칸, 라벨 "이름"에 name 이 userName 인 칸, 칸을 떠날 때 뜨는 오류 문구 -->
+<div id="app">
+  <div class="row"><label for="r-name">이름</label> <input id="r-name" name="userName" data-k="name"><span class="err" data-for="name"></span></div>
+  <div class="row"><input name="email" placeholder="이메일" data-k="email"><span class="err" data-for="email"></span></div>
+  <div class="row"><label for="r-phone">휴대폰</label> <input id="r-phone" name="phone" placeholder="숫자만" data-k="phone"><span class="err" data-for="phone"></span></div>
+  <div class="row"><label for="r-pw">비밀번호</label> <input id="r-pw" type="password" name="password" data-k="password"><span class="err" data-for="password"></span></div>
+  <div class="row"><label for="r-pw2">비밀번호 확인</label> <input id="r-pw2" type="password" name="passwordCheck" data-k="password2"><span class="err" data-for="password2"></span></div>
+  <div class="row"><label for="r-src">가입 경로</label>
+    <select id="r-src" name="source" data-k="source"><option value="">선택하세요</option><option value="search">검색</option><option value="friend">지인 소개</option><option value="ad">광고</option></select>
+    <span class="err" data-for="source"></span></div>
+  <div class="row"><label for="r-bio">소개</label> <textarea id="r-bio" name="bio" data-k="bio" rows="3" cols="40"></textarea></div>
+  <button type="button" id="submit">가입하기</button>
+  <div id="result"></div>
+</div>
+<script>
+  const state = { name: '', email: '', phone: '', password: '', password2: '', source: '', bio: '' };
+  const touched = {};
+
+  /* React 의 값 추적기 흉내: 칸의 value 에 setter 를 씌워 "마지막으로 안 값"을 기억한다 */
+  function track(el) {
+    const proto = Object.getPrototypeOf(el);
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    let last = desc.get.call(el);
+    Object.defineProperty(el, 'value', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { last = String(v); desc.set.call(this, v); }
+    });
+    return () => {
+      const now = desc.get.call(el);
+      if (now === last) return false;
+      last = now;
+      return true;
+    };
+  }
+
+  const rules = {
+    name: (v) => (/^[가-힣]{2,20}$/.test(v) ? '' : '이름을 입력하세요'),
+    email: (v) => (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) ? '' : '이메일 형식이 아닙니다'),
+    phone: (v) => (/^01\d{8,9}$/.test(v) ? '' : '휴대폰 번호는 숫자만 10~11자리'),
+    password: (v) => (v.length >= 8 ? '' : '비밀번호는 8자 이상'),
+    password2: (v) => (v && v === state.password ? '' : '비밀번호가 다릅니다'),
+    source: (v) => (v ? '' : '가입 경로를 고르세요')
+  };
+  const errorOf = (k) => (rules[k] ? rules[k](state[k]) : '');
+
+  function render() {
+    for (const el of document.querySelectorAll('[data-k]')) {
+      const k = el.dataset.k;
+      if (el.value !== state[k]) el.value = state[k];   // 제어 칸: 상태와 다르면 상태로 되돌린다
+    }
+    for (const span of document.querySelectorAll('.err')) span.textContent = touched[span.dataset.for] ? errorOf(span.dataset.for) : '';
+  }
+
+  for (const el of document.querySelectorAll('[data-k]')) {
+    const changed = track(el);
+    const onInput = () => {
+      if (!changed()) return;          // 값 추적기가 바뀐 것을 모르면 무시 (React 와 같음)
+      state[el.dataset.k] = el.value;
+      render();
+    };
+    el.addEventListener('input', onInput);
+    el.addEventListener('change', onInput);
+    el.addEventListener('blur', () => { touched[el.dataset.k] = true; render(); });
+  }
+
+  document.getElementById('submit').addEventListener('click', () => {
+    for (const k of Object.keys(rules)) touched[k] = true;
+    render();
+    const bad = Object.keys(rules).filter((k) => errorOf(k));
+    const empty = Object.keys(rules).filter((k) => !state[k]);
+    document.getElementById('result').textContent = bad.length
+      ? `오류 ${bad.length}개: ${bad.join(',')}` + (empty.length ? ` / 빈 칸: ${empty.join(',')}` : '')
+      : '가입 완료';
+  });
+</script>
+</body>
+</html>

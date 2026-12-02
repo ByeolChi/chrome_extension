@@ -3,6 +3,8 @@
 // ① 서버 질문(키보드 인증)은 켠 환경에서만: 꺼 두면 서버에 키보드 인증 시도 자체가 없음
 // ② 키 파일 로그인: 암호 없는 키·암호 걸린 키·틀린 암호, 키 확인(sshKeyInfo), 키만 받는 서버에 비밀번호로
 // ③ 서버 질문 중계(Windows ps1 만): 비밀번호 다음 OTP 를 확장에 묻고(sshPrompt) 답(sshAnswer)으로 로그인, 취소, 키 + OTP
+// ④ 중계 서버(Windows ps1 만): 지문은 중계 서버 → 대상 서버(중계를 거쳐 가져옴) 차례, 두 서버의 비밀번호·키 암호를 도우미가
+//    골라 답함, 중계 서버 OTP, 틀린 중계 비밀번호, 포워딩을 막은 중계 서버. py 도우미는 중계 서버 요청을 거부
 // 이 PC(2026-11-30 기준 개발 PC)는 회사 백신이 도우미의 SSH 동작에 반응해 돌리지 않았다. 다른 PC·가상 머신에서 돌린다.
 // 준비가 안 되면(paramiko·ssh 없음) 종료 코드 2.
 import http from 'node:http';
@@ -45,11 +47,11 @@ spawnSync(sshTool('ssh-keygen'), ['-q', '-t', 'ed25519', '-N', PASSPHRASE, '-f',
 const AUTH_FILE = path.join(tmp, 'authorized_keys');
 fs.writeFileSync(AUTH_FILE, fs.readFileSync(KEY_PLAIN + '.pub', 'utf8') + fs.readFileSync(KEY_ENC + '.pub', 'utf8'));
 
-// 시험용 SSH 서버 (모드마다 하나씩)
+// 시험용 SSH 서버 (모드마다 하나씩). 중계 서버는 다른 사용자·비밀번호로 띄운다
 const servers = [];
-function startServer(extra) {
+function startServer(extra, { user = USER, password = PASSWORD } = {}) {
   const log = [];
-  const proc = spawn(SERVER_PY, ['-I', path.join(HERE, 'ssh_server.py'), '0', path.join(tmp, 'hostkey'), USER, PASSWORD, ...extra], { windowsHide: true });
+  const proc = spawn(SERVER_PY, ['-I', path.join(HERE, 'ssh_server.py'), '0', path.join(tmp, 'hostkey'), user, password, ...extra], { windowsHide: true });
   servers.push(proc);
   return new Promise((resolve, reject) => {
     proc.stdout.on('data', (d) => {
@@ -217,12 +219,118 @@ async function scenarios(label, kind, script, env, { relay, allowAuthFailure = f
   }
 }
 
+// ④ 중계 서버(점프 호스트). 중계 서버와 대상 서버 모두 127.0.0.1 의 다른 포트 (known_hosts 에서는 [127.0.0.1]:포트 로 나뉨)
+const JUSER = 'jumper';
+const JPASSWORD = 'j@mp 9';
+const lastLine = (s) => String(s || '').split('\n').filter(Boolean).pop() || '';
+async function jumpScenarios(label, kind, script, env) {
+  const s = sessionHost(kind, script, env);
+  s.send({ type: 'ping', session: true, curlPath: '', keepMs: 0 });
+  const pong = await s.wait((m) => m.type === 'pong');
+  try {
+    check(`[${label}] ④ pong 기능 목록에 jump`, !!(pong && pong.features && pong.features.includes('jump')), JSON.stringify(pong && pong.features));
+    const jsrv = await startServer(['--mode', 'password'], { user: JUSER, password: JPASSWORD });
+    const tsrv = await startServer(['--mode', 'password']);
+    const jump = { enabled: true, host: '127.0.0.1', port: jsrv.port, user: JUSER, password: JPASSWORD };
+    const ssh = { host: '127.0.0.1', port: tsrv.port, user: USER, password: PASSWORD, jump };
+
+    // 처음: 중계 서버 지문을 모름 → (이 PC 에서 바로) 가져와 저장 → 대상 서버 지문을 모름 → 중계를 거쳐 가져와 저장 → 성공
+    const r1 = await run(s, ssh);
+    check(`[${label}] ④ 처음엔 중계 서버 지문 모름 ([127.0.0.1]:${jsrv.port})`, !r1.ok && new RegExp(`host key is known for \\[127\\.0\\.0\\.1\\]:${jsrv.port} and`).test(r1.log), lastLine(r1.log));
+    const jtrusted = await trust(s, { host: '127.0.0.1', port: jsrv.port, user: JUSER });
+    const r2 = await run(s, ssh);
+    check(`[${label}] ④ 중계 서버를 믿으면 다음은 대상 서버 지문 모름 ([127.0.0.1]:${tsrv.port})`, jtrusted && !r2.ok && new RegExp(`host key is known for \\[127\\.0\\.0\\.1\\]:${tsrv.port} and`).test(r2.log), lastLine(r2.log));
+    const scanId = `scan${++seq}`;
+    const tBefore = tsrv.log.length;
+    s.send({ type: 'sshScan', id: scanId, ssh });
+    const scan = await s.wait((m) => m.id === scanId, 120000);
+    const keys = b64text(scan && scan.keysB64);
+    const scanAuth = tsrv.log.slice(tBefore).filter((l) => /^AUTH/.test(l));
+    check(`[${label}] ④ 대상 서버 지문은 중계를 거쳐 가져오고, 대상 서버에는 로그인하지 않음`,
+      !!scan && scan.type === 'sshScanned' && new RegExp(`^\\[127\\.0\\.0\\.1\\]:${tsrv.port} ssh-ed25519 `).test(keys) && /SHA256:/.test(b64text(scan.fingerprintsB64)) && scanAuth.length === 0 && jsrv.log.some((l) => l.startsWith('FORWARD')),
+      `${scan && scan.type} · ${keys.slice(0, 40)} · 대상 로그인 시도 ${scanAuth.length} · ${b64text(scan && scan.errB64).split('\n').filter(Boolean).pop() || ''}`);
+    const trustId = `trust${++seq}`;
+    s.send({ type: 'sshTrust', id: trustId, ssh, keys });
+    const tr = await s.wait((m) => m.id === trustId);
+    const r3 = await run(s, ssh);
+    check(`[${label}] ④ 두 서버 지문을 믿은 뒤 중계 서버를 거쳐 요청 성공 (두 비밀번호를 도우미가 골라 답함)`, !!(tr && tr.added > 0) && r3.ok && jsrv.log.some((l) => l === `AUTH ok password ${JUSER}`) && tsrv.log.some((l) => l === `AUTH ok password ${USER}`),
+      `${r3.type} ${lastLine(r3.log)}`);
+
+    // 연결 테스트: 중계 서버 지문도 돌려줌
+    const tid = `test${++seq}`;
+    s.send({ type: 'sshTest', id: tid, ssh, keepMs: 0 });
+    const t1 = await s.wait((m) => m.id === tid && ['sshOk', 'sshError', 'error'].includes(m.type), 120000);
+    check(`[${label}] ④ 연결 테스트: 성공, 대상·중계 서버 지문`, !!t1 && t1.type === 'sshOk' && /SHA256:/.test(b64text(t1.fingerprintB64)) && /SHA256:/.test(b64text(t1.jumpFingerprintB64)),
+      t1 ? `${t1.type} ${lastLine(b64text(t1.messageB64))}` : '응답 없음');
+
+    // 틀린 중계 서버 비밀번호: 중계 서버 쪽 로그인 실패로 보임 (대상 서버 비밀번호는 맞음)
+    const r4 = await run(s, { ...ssh, jump: { ...jump, password: 'wrong' } });
+    check(`[${label}] ④ 틀린 중계 서버 비밀번호 → "${JUSER}@127.0.0.1: Permission denied"`, !r4.ok && new RegExp(`${JUSER}@127\\.0\\.0\\.1: Permission denied`).test(r4.log), lastLine(r4.log));
+
+    // 중계 서버는 암호 걸린 키, 대상 서버는 비밀번호
+    const jkey = await startServer(['--mode', 'key', '--authorized', AUTH_FILE], { user: JUSER, password: JPASSWORD });
+    const jumpKey = { enabled: true, host: '127.0.0.1', port: jkey.port, user: JUSER, auth: 'key', keyPath: KEY_ENC, keyPassphrase: PASSPHRASE };
+    await trust(s, { host: '127.0.0.1', port: jkey.port, user: JUSER });
+    const r5 = await run(s, { ...ssh, jump: jumpKey });
+    check(`[${label}] ④ 중계 서버 키(암호 걸림) + 대상 서버 비밀번호`, r5.ok && jkey.log.some((l) => l === `AUTH ok publickey ${JUSER}`), `${r5.type} ${lastLine(r5.log)}`);
+
+    // 중계 서버가 비밀번호 다음 OTP 를 물음: 서버 질문을 켠 환경에서 OTP 만 확장에 물음
+    const jotp = await startServer(['--mode', 'both', '--otp', OTP], { user: JUSER, password: JPASSWORD });
+    await trust(s, { host: '127.0.0.1', port: jotp.port, user: JUSER });
+    const asked = [];
+    s.setPrompt((m) => {
+      asked.push(b64text(m.promptB64));
+      s.send({ type: 'sshAnswer', id: m.id, n: m.n, answerB64: b64(OTP) });
+    });
+    const r6 = await run(s, { ...ssh, kbdInteractive: true, jump: { ...jump, port: jotp.port } });
+    check(`[${label}] ④ 중계 서버 OTP: 비밀번호는 도우미가, OTP 만 확장에 물어 성공`, r6.ok && asked.length === 1 && /Verification code/.test(asked[0]) && jotp.log.some((l) => /^AUTH ok \(kbd-otp\)/.test(l)),
+      `${r6.type} · ${JSON.stringify(asked)} · ${lastLine(r6.log)}`);
+    s.setPrompt(null);
+
+    // 서버 질문을 끈 환경은 중계 서버가 OTP 를 물어도 답하지 않음 (키보드 인증을 쓰지 않으므로 질문 자체가 없음)
+    const r7 = await run(s, { ...ssh, jump: { ...jump, port: jotp.port } });
+    check(`[${label}] ④ 서버 질문을 끈 환경: 중계 서버의 키보드 인증을 쓰지 않고 실패`, !r7.ok && /Permission denied/.test(r7.log), lastLine(r7.log));
+
+    // 포워딩을 막은 중계 서버 (AllowTcpForwarding no)
+    const jno = await startServer(['--mode', 'password', '--forward', 'no'], { user: JUSER, password: JPASSWORD });
+    await trust(s, { host: '127.0.0.1', port: jno.port, user: JUSER });
+    const r8 = await run(s, { ...ssh, jump: { ...jump, port: jno.port } });
+    check(`[${label}] ④ 포워딩을 막은 중계 서버 → "open failed: administratively prohibited"`, !r8.ok && /open failed: administratively prohibited/i.test(r8.log), lastLine(r8.log));
+
+    // 도우미가 거부하는 중계 서버 설정
+    const r9 = await run(s, { ...ssh, jump: { ...jump, port: tsrv.port } });
+    check(`[${label}] ④ 대상 서버와 같은 중계 서버는 거부`, r9.type === 'error' && /^jump server: /.test(r9.log), `${r9.type} ${r9.log}`);
+    const r10 = await run(s, { ...ssh, jump: { ...jumpKey, keyPath: '\\\\srv\\share\\id_rsa' } });
+    check(`[${label}] ④ 중계 서버 키 파일의 네트워크 경로는 거부`, r10.type === 'error' && /^jump server: network paths are not allowed/.test(r10.log), `${r10.type} ${r10.log}`);
+  } finally {
+    s.close();
+  }
+}
+
+// py 도우미는 중계 서버가 없다: 바로 접속하지 않고 거부
+async function jumpRefused(label, kind, script, env) {
+  const s = sessionHost(kind, script, env);
+  s.send({ type: 'ping', session: true, curlPath: '', keepMs: 0 });
+  const pong = await s.wait((m) => m.type === 'pong');
+  try {
+    check(`[${label}] ④ 기능 목록에 jump 없음`, !!pong && !(pong.features || []).includes('jump'), JSON.stringify(pong && pong.features));
+    const r = await run(s, { host: '127.0.0.1', port: 22, user: USER, password: PASSWORD, jump: { enabled: true, host: '127.0.0.2', port: 22, user: JUSER, password: JPASSWORD } });
+    check(`[${label}] ④ 중계 서버 요청은 "jump server: …" 로 거부`, r.type === 'error' && /^jump server: /.test(r.log), `${r.type} ${r.log}`);
+  } finally {
+    s.close();
+  }
+}
+
 console.log(`시험할 ssoda: ${SSODA_DIR}`);
 console.log(`ssh: ${(spawnSync(sshTool('ssh'), ['-V'], { encoding: 'utf8' }).stderr || '').trim()}, 시험용 서버 Python: ${SERVER_PY}\n`);
 try {
-  if (process.platform === 'win32') await scenarios('ps1', 'ps1', hostScript('ps1'), winEnv('ps1'), { relay: true });
+  if (process.platform === 'win32') {
+    await scenarios('ps1', 'ps1', hostScript('ps1'), winEnv('ps1'), { relay: true });
+    await jumpScenarios('ps1', 'ps1', hostScript('ps1'), winEnv('ps1-jump'));
+  }
   // Windows 에서 py 도우미는 PATH 의 ssh 와 sh 스크립트(SSH_ASKPASS)를 쓰므로 로그인은 환경에 따라 다를 수 있다
   await scenarios('py', 'py', hostScript('py'), process.env, { relay: false, allowAuthFailure: process.platform === 'win32' });
+  await jumpRefused('py', 'py', hostScript('py'), process.env);
 } finally {
   for (const p of servers) p.kill();
   target.close();

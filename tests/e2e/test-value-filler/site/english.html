@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sample 5 — Sign up (English, autocomplete)</title>
+<style>
+  body { font: 14px sans-serif; margin: 16px; }
+  .row { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>Create account</h1>
+<!-- 견본 화면 5 (설계서 16.1): 순수 HTML, autocomplete 표시. 함정: Coupon code, 검색 칸, Product name 칸 -->
+<form id="form" novalidate>
+  <div class="row"><label for="login">Login email</label> <input id="login" name="login_email" type="email" autocomplete="username"></div>
+  <div class="row"><label for="fn">First name</label> <input id="fn" name="first" autocomplete="given-name"></div>
+  <div class="row"><label for="ln">Last name</label> <input id="ln" name="last" autocomplete="family-name"></div>
+  <div class="row"><label for="em">Email</label> <input id="em" name="mail" type="email" autocomplete="email"></div>
+  <div class="row"><label for="ph">Phone</label> <input id="ph" name="phone" type="tel" autocomplete="tel"></div>
+  <div class="row">Date of birth
+    <select name="by" autocomplete="bday-year" id="by"><option value="">Year</option></select>
+    <select name="bm" autocomplete="bday-month" id="bm"><option value="">Month</option></select>
+    <select name="bd" autocomplete="bday-day" id="bd"><option value="">Day</option></select></div>
+  <div class="row"><label for="co">Company</label> <input id="co" name="org" autocomplete="organization"></div>
+  <div class="row"><label for="p1">Password</label> <input id="p1" name="pass" type="password" autocomplete="new-password"></div>
+  <div class="row"><label for="p2">Confirm password</label> <input id="p2" name="pass_again" type="password" autocomplete="new-password"></div>
+  <div class="row"><label for="cp">Coupon code</label> <input id="cp" name="coupon"></div>
+  <div class="row"><label for="pn">Product name</label> <input id="pn" name="product_name"></div>
+  <div class="row"><input type="search" name="q" placeholder="Search"></div>
+</form>
+<script>
+  const add = (id, from, to, fmt) => { const s = document.getElementById(id); for (let i = from; i <= to; i++) s.add(new Option(fmt ? fmt(i) : String(i), String(i))); };
+  add('by', 1950, 2010);
+  add('bm', 1, 12, (i) => ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][i - 1]);
+  add('bd', 1, 31);
+</script>
+</body>
+</html>
