@@ -2070,6 +2070,89 @@ const cases = {
     }
   },
 
+  /* 알림창(alert·confirm)이 떠 있으면 페이지가 멈춰 켜기를 처리하지 못한다. 그동안 아이콘에 '대기' 배지와
+     "알림창을 닫으면 켜집니다" 안내를 띄우고, 닫으면 미뤄 둔 켜기가 이어진 뒤 배지를 지운다.
+     기다리는 동안 다시 누른 것은 겹치지 않는다 (닫자마자 켜졌다가 바로 꺼지지 않게) */
+  async dialogWait() {
+    await freshPage();
+    await sw(`chrome.storage.local.remove('recipes').then(() => chrome.storage.sync.remove(${JSON.stringify(OUT_KEYS)})).then(() => true)`);
+    const TAB = `(await chrome.tabs.query({ url: 'http://127.0.0.1:${WEB}/*' }))[0]`;
+    const icon = () => sw(`(async () => { const t = ${TAB}; return { badge: await chrome.action.getBadgeText({ tabId: t.id }), title: await chrome.action.getTitle({ tabId: t.id }) }; })()`);
+    const defaultTitle = await sw(`chrome.runtime.getManifest().action.default_title`);
+    const opened = cdp.waitFor((m) => m.sessionId === pageS && m.method === 'Page.javascriptDialogOpening', 5000);
+    await cdp.send('Runtime.evaluate', { expression: `setTimeout(() => alert('저장되었습니다'), 0); true` }, pageS);
+    await opened;
+    await sw(`(async () => { togglePicker(${TAB}); return true; })()`); // 아이콘 누름 — 끝나기를 기다리지 않는다
+    await sleep(1200);
+    const busy = await icon();
+    await sw(`(async () => { togglePicker(${TAB}); return true; })()`); // 기다리는 동안 한 번 더
+    await sleep(300);
+    await cdp.send('Page.handleJavaScriptDialog', { accept: true }, pageS);
+    let on = false;
+    for (let i = 0; i < 80 && !on; i++) {
+      on = await iso('!!(window.__cleanShot && window.__cleanShot.state.active)').catch(() => false);
+      if (!on) await sleep(50);
+    }
+    await sleep(800); // 두 번째 누름이 미뤄졌다가 끄지 않는지
+    const still = await iso('!!(window.__cleanShot && window.__cleanShot.state.active)').catch(() => false);
+    const after = await icon();
+    check('알림창 때문에 페이지가 답하지 않으면 아이콘에 대기 배지와 "알림창을 닫으면 켜집니다" 안내', busy.badge === '대기' && /알림창을 닫으면/.test(busy.title), busy);
+    check('알림창을 닫으면 미뤄 둔 켜기가 이어지고, 기다리는 동안 다시 누른 것은 겹치지 않음(켜진 채)', on && still, { on, still });
+    check('켜지면 대기 배지를 지우고 안내를 원래 이름으로', after.badge === '' && after.title === defaultTitle, { after, defaultTitle });
+    await closePicker();
+  },
+
+  /* 오른쪽 클릭 메뉴 "CleanShot 으로 정리·캡처": 아이콘과 같이 켜고 끈다. 툴바가 없는 새 창 팝업(window.open)에서도 켜서 저장 */
+  async contextMenu() {
+    await freshPage();
+    await sw(`chrome.storage.local.remove('recipes').then(() => chrome.storage.sync.remove(${JSON.stringify(OUT_KEYS)})).then(() => true)`);
+    const menu = await sw(`new Promise((ok) => { try { chrome.contextMenus.update('cleanshot-toggle', {}, () => ok(chrome.runtime.lastError ? chrome.runtime.lastError.message : 'ok')); } catch (e) { ok(String(e && e.message || e)); } })`);
+    const listening = await sw(`typeof onMenuClicked === 'function' && chrome.contextMenus.onClicked.hasListener(onMenuClicked)`);
+    check('오른쪽 클릭 메뉴 항목이 있고, 누르면 처리하는 함수가 걸려 있음', menu === 'ok' && listening === true, { menu, listening });
+    const TAB = `(await chrome.tabs.query({ url: 'http://127.0.0.1:${WEB}/main.html' }))[0]`;
+    const activeIn = (tabExpr) => sw(`(async () => { const t = ${tabExpr}; const r = await chrome.scripting.executeScript({ target: { tabId: t.id }, func: () => !!(window.__cleanShot && window.__cleanShot.state.active) }); return r[0].result; })()`);
+    await sw(`(async () => { onMenuClicked({ menuItemId: 'cleanshot-toggle' }, ${TAB}); return true; })()`);
+    await sleep(600);
+    const on1 = await activeIn(TAB);
+    await sw(`(async () => { onMenuClicked({ menuItemId: 'cleanshot-toggle' }, ${TAB}); return true; })()`);
+    await sleep(400);
+    const on2 = await activeIn(TAB);
+    await sw(`(async () => { onMenuClicked({ menuItemId: 'other-menu' }, ${TAB}); return true; })()`);
+    await sleep(400);
+    const on3 = await activeIn(TAB);
+    check('메뉴를 누르면 켜지고, 한 번 더 누르면 꺼짐(아이콘과 같음), 다른 메뉴 항목은 무시', on1 === true && on2 === false && on3 === false, { on1, on2, on3 });
+
+    // 새 창 팝업: 툴바(아이콘)가 없는 창에서 메뉴로 켜고 Enter 로 저장
+    await cdp.send('Runtime.evaluate', { expression: `window.open(location.origin + '/main.html?popup=1', 'cspop', 'popup,width=900,height=640'); true`, userGesture: true }, pageS);
+    let popT = null;
+    for (let i = 0; i < 60 && !popT; i++) {
+      const { targetInfos } = await cdp.send('Target.getTargets');
+      popT = targetInfos.find((t) => t.type === 'page' && t.url.includes('popup=1'));
+      if (!popT) await sleep(100);
+    }
+    const POP = `(await chrome.windows.getAll({ populate: true })).find((w) => w.type === 'popup').tabs[0]`;
+    try {
+      const popS = (await cdp.send('Target.attachToTarget', { targetId: popT.targetId, flatten: true })).sessionId;
+      await cdp.send('Runtime.enable', {}, popS);
+      await sleep(700);
+      const win = await sw(`(async () => { const w = (await chrome.windows.getAll({ populate: true })).find((x) => x.type === 'popup'); return w ? { type: w.type, url: w.tabs[0].url } : null; })()`);
+      await sw(`(async () => { onMenuClicked({ menuItemId: 'cleanshot-toggle' }, ${POP}); return true; })()`);
+      await sleep(700);
+      const onPop = await activeIn(POP);
+      const before = new Set(listFiles());
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' }, popS);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 }, popS);
+      const f = await waitNewFile(before, /\.png$/);
+      const img = f ? decodePng(fs.readFileSync(f)) : null;
+      check('툴바가 없는 새 창 팝업에서도 메뉴로 켜서 Enter 로 저장 (그 창 화면)', !!win && win.type === 'popup' && onPop === true && !!img && img.width > 0,
+        { win, onPop, file: f && path.basename(f), size: img && `${img.width}x${img.height}` });
+    } finally {
+      await sw(`(async () => { const w = (await chrome.windows.getAll()).find((x) => x.type === 'popup'); if (w) await chrome.windows.remove(w.id); return true; })()`).catch(() => {});
+      await cdp.send('Target.activateTarget', { targetId: pageTargetId }).catch(() => {});
+      await sleep(400);
+    }
+  },
+
   /* 3 저장 실패 시 대체 경로 */
   async fallback() {
     await freshPage();

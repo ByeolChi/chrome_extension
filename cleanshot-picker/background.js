@@ -41,7 +41,13 @@ chrome.runtime.onInstalled.addListener(ensureWarmAlarm);
 chrome.runtime.onStartup.addListener(ensureWarmAlarm);
 ensureWarmAlarm();
 
-/* ---------------------------------------------------------------- 진입점 */
+/* ---------------------------------------------------------------- 진입점
+ * 툴바 아이콘, 단축키(Alt+Shift+S), 페이지의 오른쪽 클릭 메뉴 "CleanShot 으로 정리·캡처" — 셋 다 같은 켜기·끄기다.
+ * 오른쪽 클릭 메뉴는 툴바(아이콘)가 없는 새 창 팝업(window.open)이나, 아이콘을 퍼즐 메뉴에 넣어 둔 경우를 위한 것이다.
+ * 메뉴를 누르면 아이콘을 누른 것과 같이 그 탭에 activeTab 이 주어진다.
+ */
+
+const MENU_ID = 'cleanshot-toggle';
 
 chrome.action.onClicked.addListener((tab) => {
   togglePicker(tab);
@@ -53,6 +59,41 @@ chrome.commands.onCommand.addListener(async (command) => {
   togglePicker(tab);
 });
 
+/* 메뉴는 설치·업데이트 때 한 번 만든다(크롬이 기억한다). 예전 것이 남아 있으면 지우고 다시 만든다 */
+function setupMenu() {
+  const failed = (err) => console.warn('[CleanShot] 오른쪽 클릭 메뉴를 만들지 못했습니다:', err);
+  try {
+    chrome.contextMenus.removeAll(() => {
+      chrome.contextMenus.create({
+        id: MENU_ID,
+        title: 'CleanShot 으로 정리·캡처',
+        contexts: ['page', 'frame', 'selection', 'link', 'image', 'video', 'audio', 'editable'],
+        documentUrlPatterns: ['http://*/*', 'https://*/*', 'file:///*'] // 주입할 수 있는 페이지에만
+      }, () => { if (chrome.runtime.lastError) failed(chrome.runtime.lastError.message); });
+    });
+  } catch (err) {
+    failed(err);
+  }
+}
+
+function onMenuClicked(info, tab) {
+  if (!info || info.menuItemId !== MENU_ID) return;
+  togglePicker(tab);
+}
+
+chrome.runtime.onInstalled.addListener(setupMenu);
+chrome.contextMenus.onClicked.addListener(onMenuClicked);
+
+/* 켜기·끄기. 페이지에 알림창·확인창(alert·confirm)이 떠 있으면 페이지가 멈춰 있어, 메시지도 주입도 그 창을 닫을 때까지
+   미뤄진다(닫으면 그대로 이어진다). 그동안 아무 반응이 없어 보이지 않게, 0.6초 안에 끝나지 않으면 아이콘에 '대기' 배지와
+   "알림창을 닫으면 켜집니다" 안내를 띄우고 끝나면 지운다. 기다리는 동안 다시 누른 것은 무시한다 — 쌓아 두면 알림창을 닫자마자
+   켜졌다가 바로 꺼진다. 알림창 자체는 크롬이 페이지 위에 따로 그리는 창이라 찍은 그림에는 들어가지 않는다. */
+const BUSY_AFTER_MS = 600;
+const BUSY_BADGE = '대기';
+const BUSY_TITLE = '페이지에 알림창(확인창)이 떠 있어 기다리는 중입니다. 알림창을 닫으면 CleanShot 이 켜집니다.';
+const DEFAULT_TITLE = (chrome.runtime.getManifest().action || {}).default_title || 'CleanShot Picker';
+const pendingToggle = new Set(); // 켜기·끄기를 아직 기다리는 탭
+
 async function togglePicker(tab) {
   if (!tab || typeof tab.id !== 'number') return;
 
@@ -62,9 +103,23 @@ async function togglePicker(tab) {
     return;
   }
 
+  if (pendingToggle.has(tab.id)) return; // 앞의 누름을 아직 처리하는 중 (알림창이 떠 있다)
+  pendingToggle.add(tab.id);
+  let busy = false;
+  const timer = setTimeout(() => { busy = true; showBusy(tab.id); }, BUSY_AFTER_MS);
+  try {
+    await toggleIn(tab.id);
+  } finally {
+    clearTimeout(timer);
+    pendingToggle.delete(tab.id);
+    if (busy) await clearBusy(tab.id);
+  }
+}
+
+async function toggleIn(tabId) {
   // 이미 들어가 있으면 메시지 한 통으로 끝난다 — 스크립트를 다시 컴파일하지 않는다
   try {
-    const res = await chrome.tabs.sendMessage(tab.id, { type: 'CLEANSHOT_TOGGLE' });
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'CLEANSHOT_TOGGLE' });
     if (res && res.ok) return;
   } catch (_) {
     /* 아직 주입 전인 탭이다. 아래에서 넣는다. */
@@ -72,12 +127,28 @@ async function togglePicker(tab) {
 
   try {
     await chrome.scripting.executeScript({
-      target: { tabId: tab.id, allFrames: false },
+      target: { tabId, allFrames: false },
       files: INJECT_FILES
     });
   } catch (err) {
     console.warn('[CleanShot] 주입 실패:', err);
-    await flashBadge(tab.id, '✕', '#c0392b');
+    await flashBadge(tabId, '✕', '#c0392b');
+  }
+}
+
+function showBusy(tabId) {
+  chrome.action.setBadgeBackgroundColor({ tabId, color: '#d97706' }).catch(() => {});
+  chrome.action.setBadgeText({ tabId, text: BUSY_BADGE }).catch(() => {});
+  chrome.action.setTitle({ tabId, title: BUSY_TITLE }).catch(() => {});
+}
+
+/* 대기 표시만 지운다 (그사이 주입 실패 ✕ 같은 다른 배지로 바뀌었으면 그대로 둔다) */
+async function clearBusy(tabId) {
+  try {
+    if ((await chrome.action.getBadgeText({ tabId })) === BUSY_BADGE) await chrome.action.setBadgeText({ tabId, text: '' });
+    await chrome.action.setTitle({ tabId, title: DEFAULT_TITLE });
+  } catch (_) {
+    /* 탭이 닫혔다 */
   }
 }
 
